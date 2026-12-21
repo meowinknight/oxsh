@@ -15,7 +15,9 @@ fn oxsh_in(dir: &std::path::Path, script: &str, stdin: &str) -> Out {
         .arg(script)
         .current_dir(dir)
         .env("HOME", dir)
+        // never touch the real history file (history -c clears it)
         .env_remove("OXSH_HISTFILE")
+        .env_remove("XDG_DATA_HOME")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -571,4 +573,102 @@ fn plain_lists_are_not_called_text() {
     assert!(e.contains("no column 'name': the input is a plain list, not a table"), "{e}");
     let e = run("printf 'a\\nb\\n' | where name == a").stderr;
     assert!(e.contains("the input is plain text (lines), not a table"), "{e}");
+}
+
+#[test]
+fn history_is_data() {
+    let d = tempdir("history-data");
+    let file = d.join(".local/share/oxsh/history");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    // two lines from before v0.5.0 and one with timestamps from long ago
+    std::fs::write(&file, "old one\necho a\\nb\n\\@1000000000 5 3 slow thing\n").unwrap();
+    let script = "echo hi\nfalse\nhistory | get command > commands.txt\nhistory | where status == 1 | get command > failed.txt\nhistory | where duration > 2s | select command duration status | to csv > slow.csv\nhistory > plain.txt\nhistory | where when < 1day | count-by status | to csv > counts.csv\nhistory | last 2 | get command > last.txt\nhistory | sort-by duration -r | first | get command > slowest.txt\nhistory | get duration | math sum > total.txt\nexit\n";
+    interactive_in(&d, script);
+    let read = |name: &str| std::fs::read_to_string(d.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(
+        read("commands.txt"),
+        "old one\necho a\nb\nslow thing\necho hi\nfalse\nhistory | get command > commands.txt\n"
+    );
+    assert_eq!(read("failed.txt"), "false\n");
+    assert_eq!(read("slow.csv"), "command,duration,status\nslow thing,5,3\n");
+    // into a file, history is the numbered text it always was
+    assert!(read("plain.txt").starts_with("1  old one\n2  echo a\n        b\n3  slow thing\n4  echo hi\n"));
+    // today's commands by status: the one running now has none yet
+    assert_eq!(read("counts.csv"), "status,count\n0,5\n1,1\n,1\n");
+    assert_eq!(
+        read("last.txt"),
+        "history | where when < 1day | count-by status | to csv > counts.csv\nhistory | last 2 | get command > last.txt\n"
+    );
+    // empty durations (old entries, the command running now) sort last and add nothing
+    assert_eq!(read("slowest.txt"), "slow thing\n");
+    assert_eq!(read("total.txt"), "5\n");
+    // the file keeps the old lines as they were and adds when, how long and the status
+    let saved = read(".local/share/oxsh/history");
+    assert!(saved.starts_with("old one\necho a\\nb\n\\@1000000000 5 3 slow thing\n\\@"), "{saved}");
+    assert!(saved.contains(" 0 1 false\n"), "{saved}");
+    assert!(saved.ends_with(" exit\n"), "{saved}");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn history_keeps_commands_that_never_finish() {
+    let d = tempdir("history-exec");
+    // `exec true` replaces the shell, so it never comes back to finish the entry
+    interactive_in(&d, "echo one\nexec true\n");
+    let saved = std::fs::read_to_string(d.join(".local/share/oxsh/history")).unwrap();
+    assert!(saved.contains(" - - echo one\n") && saved.contains(" 0 0 echo one\n"), "{saved}");
+    assert!(saved.ends_with(" - - exec true\n"), "{saved}");
+    // the next shell has both, each once, and exec true has no duration or status
+    let script = "history | first 2 | select command duration status | to csv > h.csv\nexit\n";
+    interactive_in(&d, script);
+    let h = std::fs::read_to_string(d.join("h.csv")).unwrap();
+    assert_eq!(h, "command,duration,status\necho one,0,0\nexec true,,\n");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn history_in_scripts() {
+    // scripts have no history, but history still is data into data commands and text elsewhere
+    check("history | length", "0\n");
+    check("history | wc -l", "0\n");
+    let o = run("history -x");
+    assert_eq!(o.status, 2);
+    assert!(o.stderr.contains("history: unknown option: -x"), "{}", o.stderr);
+    assert_eq!(run("history --help").stdout, run("help history").stdout);
+    // -c empties the history file (here one in a test folder)
+    let d = tempdir("history-clear");
+    let file = d.join(".local/share/oxsh/history");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "secret\n").unwrap();
+    assert_eq!(oxsh_in(&d, "history -c; echo $?", "").stdout, "0\n");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn assignments_before_builtins_and_data_commands() {
+    check("X=1 eval 'echo $X'; echo \"[$X]\"", "1\n[]\n");
+    check("Y=old; Y=new eval 'echo $Y'; echo $Y", "new\nold\n");
+    // exported for the programs the builtin starts, then gone again
+    check("Z=1 eval 'sh -c \"echo \\$Z\"'; sh -c 'echo \"[$Z]\"'", "1\n[]\n");
+    check("printf 'a\\nb\\n' | G=hi each 'echo $G {}'", "hi a\nhi b\n");
+    let d = tempdir("temp-env");
+    std::fs::write(d.join("l.txt"), "x\n").unwrap();
+    assert_eq!(oxsh_in(&d, "G=hey each 'echo $G {}' < l.txt; echo \"[$G]\"", "").stdout, "hey x\n[]\n");
+    std::fs::remove_dir_all(&d).unwrap();
+    let o = run("XDG_CONFIG_HOME=/elsewhere help config");
+    assert!(o.stdout.contains("Your config file: /elsewhere/oxsh/config.oxsh"), "{}", o.stdout);
+}
+
+#[test]
+fn empty_text_input() {
+    check("printf '' | length", "0\n");
+    check("printf '' | lines", "");
+    check("printf '' | count-by", "");
+    check("true | length", "0\n");
+    check("printf '' | math sum", "0\n");
+    check("grep nothing-matches /dev/null | where it =~ x | length", "0\n");
+    // nothing piped in at all is still a mistake
+    let o = run("length");
+    assert!(o.stderr.contains("no input"), "{}", o.stderr);
 }

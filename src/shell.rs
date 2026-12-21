@@ -62,7 +62,7 @@ pub struct Shell {
     pub shell_pgid: Pid,
     pub shell_termios: Option<Termios>,
 
-    pub history: Vec<String>,
+    pub history: Vec<crate::history::Entry>,
     pub flow: Flow,
     pub loop_depth: u32,
     pub func_depth: u32,
@@ -92,7 +92,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("false", "fail"),
     ("fg", "bring a job to the foreground"),
     ("help", "show help: help, help <command>, help keys, help tables"),
-    ("history", "show command history (-c clears it)"),
+    ("history", "the commands you ran, as a table (-c clears it)"),
     ("jobs", "list jobs"),
     ("kill", "send a signal to a process or %job"),
     ("local", "make function-local variables"),

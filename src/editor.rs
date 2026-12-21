@@ -22,7 +22,8 @@ pub trait Helper {
     /// Text to show greyed out after the cursor (an autosuggestion).
     fn hint(&self, line: &str) -> Option<String>;
     fn complete(&self, line: &str, pos: usize) -> Completion;
-    fn history(&self) -> &[String];
+    /// The commands in the history, oldest first.
+    fn history(&self) -> Vec<&str>;
 }
 
 pub enum ReadResult {
@@ -285,15 +286,15 @@ impl Editor {
                                 break None;
                             }
                         }
-                        let e = &hist[i];
-                        if e.starts_with(&hist_prefix) && *e != current {
+                        let e = hist[i];
+                        if e.starts_with(&hist_prefix) && e != current {
                             break Some(i);
                         }
                     };
                     match found {
                         Some(i) => {
                             hist_pos = Some(i);
-                            let e = hist[i].clone();
+                            let e = hist[i].to_string();
                             self.set_line(&e);
                         }
                         None if !up => {
@@ -550,9 +551,9 @@ impl Editor {
         let mut skip = 0usize; // how many matches to skip (Ctrl+R again = older)
         loop {
             let hist = helper.history();
-            let matches: Vec<&String> = {
+            let matches: Vec<&str> = {
                 let mut seen = Vec::new();
-                for e in hist.iter().rev() {
+                for &e in hist.iter().rev() {
                     if e.contains(&query) && !seen.contains(&e) {
                         seen.push(e);
                     }
@@ -561,7 +562,7 @@ impl Editor {
             };
             let found =
                 if query.is_empty() { None } else { matches.get(skip.min(matches.len().saturating_sub(1))).copied() };
-            let shown = found.cloned().unwrap_or_default();
+            let shown = found.map(str::to_string).unwrap_or_default();
             self.set_line(&shown);
             let label = if found.is_some() || query.is_empty() { "search" } else { "no match" };
             let p = format!("\x1b[2m({label})\x1b[0m '{query}': ");

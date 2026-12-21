@@ -10,7 +10,7 @@
 use crate::ast::*;
 use crate::builtins;
 use crate::jobs::{Job, ProcState};
-use crate::shell::{Flow, Shell, is_builtin};
+use crate::shell::{Flow, Shell, Var, is_builtin};
 use crate::sys::{self, Pid};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -474,7 +474,7 @@ impl Shell {
             return self.builtin_exec(&argv[1..], &env, &s.redirs);
         } else if let Some(body) = self.functions.get(&name).cloned() {
             return self.with_redirs(&s.redirs, in_child, |sh| sh.call_function(&body, &argv, &env));
-        } else if crate::data::is_data_command(&name)
+        } else if (crate::data::is_data_command(&name) || crate::data::is_data_builtin(&name))
             && stage_decision.unwrap_or_else(|| {
                 let ctx = crate::data::DataCtx {
                     prev_data: false,
@@ -485,12 +485,14 @@ impl Shell {
             })
         {
             let has_input = self.pipe_input || s.redirs.iter().any(|r| r.fd == 0);
-            return self.with_redirs(&s.redirs, in_child, |sh| crate::data::run(sh, &argv, has_input));
+            return self.with_redirs(&s.redirs, in_child, |sh| {
+                sh.with_temp_env(&env, |sh| crate::data::run(sh, &argv, has_input))
+            });
         } else if name == "command" && argv.len() > 1 && !argv[1].starts_with('-') {
             argv.remove(0);
         } else if is_builtin(&name) {
             return self.with_redirs(&s.redirs, in_child, |sh| {
-                let status = builtins::run(sh, &argv);
+                let status = sh.with_temp_env(&env, |sh| builtins::run(sh, &argv));
                 let _ = std::io::stdout().flush();
                 status
             });
@@ -540,6 +542,28 @@ impl Shell {
         };
         let status = f(self);
         self.restore_fds(saved);
+        status
+    }
+
+    /// Runs `f` with `NAME=value` assignments set as exported variables, then puts the
+    /// old values back: `GREETING=hi each 'echo $GREETING {}'`, `X=1 eval 'echo $X'`.
+    fn with_temp_env(&mut self, env: &[(String, String)], f: impl FnOnce(&mut Shell) -> i32) -> i32 {
+        let saved: Vec<(String, Option<Var>)> =
+            env.iter().map(|(k, _)| (k.clone(), self.vars.get(k).cloned())).collect();
+        for (k, v) in env {
+            self.set_exported(k, v);
+        }
+        let status = f(self);
+        for (name, old) in saved.into_iter().rev() {
+            match old {
+                Some(v) => {
+                    self.vars.insert(name, v);
+                }
+                None => {
+                    self.vars.remove(&name);
+                }
+            }
+        }
         status
     }
 

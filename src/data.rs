@@ -78,7 +78,13 @@ pub fn is_data_command(name: &str) -> bool {
 
 /// Commands that produce data from nothing (they don't read their input).
 pub fn is_source(name: &str) -> bool {
-    matches!(name, "ls" | "ps" | "open" | "sys" | "du")
+    matches!(name, "ls" | "ps" | "open" | "sys" | "du" | "history")
+}
+
+/// Builtins that are also data sources. `history` is a table on the screen or piped
+/// into a data command, and the builtin's numbered text everywhere else.
+pub fn is_data_builtin(name: &str) -> bool {
+    name == "history"
 }
 
 /// Whether the data version of `ls`/`ps`/`du` understands these arguments. If not, the
@@ -88,6 +94,7 @@ pub fn args_supported(name: &str, args: &[String]) -> bool {
         "ls" => args.iter().all(|a| a == "-" || !a.starts_with('-') || a[1..].chars().all(|c| "alhtrSAd".contains(c))),
         "ps" => args.is_empty(),
         "du" => args.iter().all(|a| !a.starts_with('-')),
+        "history" => args.is_empty(),
         _ => true,
     }
 }
@@ -109,10 +116,12 @@ impl Shell {
     /// like `uniq` when its input is data.
     pub fn wants_data(&self, argv: &[String], ctx: &DataCtx) -> bool {
         let name = argv[0].as_str();
-        if !is_data_command(name) || self.functions.contains_key(name) {
+        let builtin = is_data_builtin(name);
+        if !(is_data_command(name) || builtin) || self.functions.contains_key(name) {
             return false;
         }
-        if self.find_command(name).is_none() {
+        // a builtin like history clashes with its own text output, the way ls does with ^ls
+        if !builtin && self.find_command(name).is_none() {
             return true;
         }
         if is_source(name) {
@@ -149,7 +158,7 @@ pub fn run(sh: &mut Shell, argv: &[String], has_input: bool) -> i32 {
     }
     // Ctrl+C reaches the interactive shell itself while a command like `du /` runs in it
     let catch = sh.interactive && sys::catch_interrupts();
-    let result = exec(name, &argv[1..], input);
+    let result = if name == "history" { Ok(crate::history::table(&sh.history)) } else { exec(name, &argv[1..], input) };
     if catch {
         sys::stop_catching_interrupts();
     }
@@ -209,19 +218,25 @@ fn plain_text_has_no(col: &str, input: &Value, tip: &str) -> String {
     )
 }
 
-/// Reads the command's input: data from a data command, text from anything else,
-/// nothing from a terminal.
+/// Reads the command's input (something is piped or redirected in): data from a data
+/// command, text from anything else.
 fn read_input() -> Res<Value> {
     let mut bytes = Vec::new();
     std::io::stdin().lock().read_to_end(&mut bytes).map_err(|e| format!("reading input: {e}"))?;
+    input_value(&bytes)
+}
+
+/// What a command's input bytes mean: data after the magic header, otherwise text.
+/// Empty text is an empty list (no lines), so `printf '' | length` is 0.
+fn input_value(bytes: &[u8]) -> Res<Value> {
     if let Some(rest) = bytes.strip_prefix(MAGIC) {
         let text = std::str::from_utf8(rest).map_err(|_| "corrupt data in pipe".to_string())?;
         return parse_json(text, true);
     }
     if bytes.is_empty() {
-        return Ok(Value::Nothing);
+        return Ok(Value::List(vec![]));
     }
-    Ok(Value::Str(String::from_utf8_lossy(&bytes).into_owned()))
+    Ok(Value::Str(String::from_utf8_lossy(bytes).into_owned()))
 }
 
 fn emit(v: &Value, data_out: bool) {
@@ -679,14 +694,21 @@ fn sort_by(args: &[String], input: Value) -> Res<Value> {
         let key = |v: &Value| {
             if let Value::Record(r) = v { field(r, c).cloned().unwrap_or(Value::Nothing) } else { Value::Nothing }
         };
-        rows.sort_by(|a, b| cmp_values(&key(a), &key(b)));
+        rows.sort_by(|a, b| sort_order(&key(a), &key(b), reverse));
     } else {
-        rows.sort_by(cmp_values);
-    }
-    if reverse {
-        rows.reverse();
+        rows.sort_by(|a, b| sort_order(a, b, reverse));
     }
     Ok(Value::List(rows))
+}
+
+/// The order for sort-by: smallest first (largest with -r), and empty values last
+/// either way, so `history | sort-by duration -r` starts with the slowest command.
+fn sort_order(a: &Value, b: &Value, reverse: bool) -> Ordering {
+    match (a, b) {
+        (Value::Nothing, _) | (_, Value::Nothing) => cmp_values(a, b),
+        _ if reverse => cmp_values(b, a),
+        _ => cmp_values(a, b),
+    }
 }
 
 fn take(name: &str, args: &[String], input: Value) -> Res<Value> {
@@ -756,8 +778,10 @@ fn math(args: &[String], input: Value) -> Res<Value> {
     if !matches!(op, "sum" | "avg" | "min" | "max") {
         return Err(unknown_word("operation", op, &["sum", "avg", "min", "max"], USAGE));
     }
+    // empty cells (like the duration of a command that is still running) are skipped
     let items: Vec<Value> = as_list(input)?
         .into_iter()
+        .filter(|v| *v != Value::Nothing)
         .map(|v| match v {
             Value::Str(s) => s
                 .trim()
@@ -773,7 +797,8 @@ fn math(args: &[String], input: Value) -> Res<Value> {
         })
         .collect::<Res<_>>()?;
     if items.is_empty() {
-        return Ok(Value::Nothing);
+        // the sum of nothing is 0; the average, smallest or largest of nothing is empty
+        return Ok(if op == "sum" { Value::Int(0) } else { Value::Nothing });
     }
     match op {
         "min" => return Ok(items.into_iter().min_by(cmp_values).unwrap()),
@@ -1253,6 +1278,112 @@ fn describe_err(e: &std::io::Error) -> String {
         std::io::ErrorKind::PermissionDenied => "permission denied".into(),
         k => k.to_string().to_lowercase(),
     }
+}
+
+// ------------------------------------------------------------ columns, for completion
+
+/// The columns of `ls`, and the ones `ls -l` adds (`target` only for symlinks).
+const LS_COLUMNS: &[&str] = &["name", "type", "size", "modified"];
+const LS_LONG_COLUMNS: &[&str] = &["mode", "user", "group", "target"];
+const PS_COLUMNS: &[&str] = &["pid", "ppid", "name", "status", "user", "cpu", "mem", "time", "command"];
+
+/// The columns that come out of a pipeline, worked out without running it (for Tab
+/// completion). `stages` holds the words of each stage. None when that can't be known:
+/// it doesn't start with a data source, or a stage like `get` or a normal program
+/// changes the data in a way only running it would show.
+pub fn columns_of(stages: &[Vec<String>]) -> Option<Vec<String>> {
+    let (first, rest) = stages.split_first()?;
+    let mut cols = source_columns(first)?;
+    for stage in rest {
+        cols = columns_after(stage, cols)?;
+    }
+    Some(cols)
+}
+
+/// The columns a data source gives: `ls`, `ls -l`, `ps`, `du`, `sys`, `history`, and
+/// `open` on a CSV, TSV or JSON file (read from the file itself).
+fn source_columns(argv: &[String]) -> Option<Vec<String>> {
+    let (name, args) = argv.split_first()?;
+    if !is_source(name) || !args_supported(name, args) {
+        return None;
+    }
+    let owned = |l: &[&str]| l.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+    match name.as_str() {
+        "ls" => {
+            let long = args.iter().any(|a| a.starts_with('-') && a.contains('l'));
+            Some(if long { owned(&[LS_COLUMNS, LS_LONG_COLUMNS].concat()) } else { owned(LS_COLUMNS) })
+        }
+        "ps" => Some(owned(PS_COLUMNS)),
+        "du" => Some(owned(&["name", "size"])),
+        "sys" => Some(column_names(&sys_info())),
+        "history" => Some(owned(crate::history::COLUMNS)),
+        "open" => file_columns(args),
+        _ => None,
+    }
+}
+
+/// The columns after one more data command, given the columns coming in.
+fn columns_after(argv: &[String], cols: Vec<String>) -> Option<Vec<String>> {
+    let (name, args) = argv.split_first()?;
+    match name.as_str() {
+        "where" | "sort-by" | "reverse" | "first" | "last" | "skip" | "uniq" => Some(cols),
+        "select" => Some(args.to_vec()),
+        "reject" => Some(cols.into_iter().filter(|c| !args.contains(c)).collect()),
+        "count-by" => {
+            let col = match args {
+                [] => "value",
+                [c] if c == "it" => "value",
+                [c] => c.as_str(),
+                _ => return None,
+            };
+            let count = if col == "count" { "rows" } else { "count" };
+            Some(vec![col.to_string(), count.to_string()])
+        }
+        _ => None,
+    }
+}
+
+/// `open file.csv`: the column names in the file's first line, or a JSON file's
+/// top-level keys (of the object, or of the objects in its list).
+fn file_columns(args: &[String]) -> Option<Vec<String>> {
+    if args.iter().any(|a| a == "--raw" || a == "-r") {
+        return None;
+    }
+    let path = std::path::Path::new(args.iter().find(|a| !a.starts_with('-'))?);
+    let ext = path.extension()?.to_string_lossy().to_lowercase();
+    // only regular files: reading a named pipe would wait forever
+    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+    let cols = match ext.as_str() {
+        "csv" | "tsv" => {
+            // the header is near the start: don't read a huge file to find it
+            let mut head = Vec::new();
+            std::fs::File::open(path).ok()?.take(64 * 1024).read_to_end(&mut head).ok()?;
+            csv_header(&String::from_utf8_lossy(&head), if ext == "csv" { ',' } else { '\t' })
+        }
+        "json" if meta.len() <= 16 * 1024 * 1024 => {
+            column_names(&parse_json(&std::fs::read_to_string(path).ok()?, false).ok()?)
+        }
+        _ => return None,
+    };
+    (!cols.is_empty()).then_some(cols)
+}
+
+/// The column names in the first line of CSV or TSV text (a quoted name may go on over
+/// several lines).
+fn csv_header(text: &str, delim: char) -> Vec<String> {
+    let mut header = String::new();
+    for line in text.lines() {
+        if header.is_empty() && line.trim().is_empty() {
+            continue;
+        }
+        header.push_str(line);
+        header.push('\n');
+        if header.matches('"').count().is_multiple_of(2) {
+            break;
+        }
+    }
+    // the header twice: the second copy becomes a row, so the table has every column
+    parse_csv(&header.repeat(2), delim).map(|v| column_names(&v)).unwrap_or_default()
 }
 
 // ------------------------------------------------------------ each
@@ -1819,6 +1950,8 @@ fn grid(v: &Value) -> (Vec<String>, Vec<Vec<Value>>) {
                 .collect();
             (cols, rows)
         }
+        // no rows (nothing matched, or empty input): no columns either
+        Value::List(l) if l.is_empty() => (vec![], vec![]),
         Value::List(l) => (vec!["value".into()], l.iter().map(|x| vec![x.clone()]).collect()),
         Value::Record(r) => {
             (r.iter().map(|(k, _)| k.clone()).collect(), vec![r.iter().map(|(_, x)| x.clone()).collect()])
@@ -1839,6 +1972,9 @@ fn to_csv(v: &Value, delim: char) -> String {
             s.to_string()
         }
     };
+    if cols.is_empty() {
+        return String::new();
+    }
     let mut out = String::new();
     out.push_str(&cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(&delim.to_string()));
     out.push('\n');
@@ -1851,6 +1987,9 @@ fn to_csv(v: &Value, delim: char) -> String {
 
 fn to_md(v: &Value) -> String {
     let (cols, rows) = grid(v);
+    if cols.is_empty() {
+        return String::new();
+    }
     let esc = |s: String| s.replace('|', "\\|").replace('\n', " ");
     let mut out = format!(
         "| {} |\n|{}|\n",
@@ -2266,6 +2405,18 @@ mod tests {
     }
 
     #[test]
+    fn math_skips_empty_cells() {
+        let math = |op: &str, l: Vec<Value>| exec("math", &[op.into()], Value::List(l)).unwrap();
+        // the duration of a command that is still running is empty
+        let durations = vec![Value::Duration(3), Value::Nothing, Value::Duration(5)];
+        assert_eq!(math("sum", durations.clone()), Value::Duration(8));
+        assert_eq!(math("max", durations), Value::Duration(5));
+        assert_eq!(math("sum", vec![]), Value::Int(0));
+        assert_eq!(math("avg", vec![Value::Nothing]), Value::Nothing);
+        assert_eq!(exec("math", &["sum".into()], input_value(b"").unwrap()).unwrap(), Value::Int(0));
+    }
+
+    #[test]
     fn csv_and_columns() {
         let v = parse_csv("name,age,note\nann,31,\"likes, commas\"\nbob,40,\"say \"\"hi\"\"\"\n", ',').unwrap();
         assert_eq!(get(&v, "0.age").unwrap(), Value::Int(31));
@@ -2386,6 +2537,66 @@ mod tests {
         assert_eq!(skipped, 0);
         assert!(args_supported("du", &["a".into(), "b c".into()]));
         assert!(!args_supported("du", &["-sh".into()]));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn sort_by_puts_empty_values_last() {
+        let row = |n: &str, d: Value| Value::Record(vec![("name".into(), s(n)), ("duration".into(), d)]);
+        let rows = Value::List(vec![
+            row("old", Value::Nothing),
+            row("quick", Value::Duration(1)),
+            row("slow", Value::Duration(9)),
+            row("running", Value::Nothing),
+        ]);
+        let sorted = |args: &[&str]| {
+            names(&exec("sort-by", &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(), rows.clone()).unwrap())
+        };
+        assert_eq!(sorted(&["duration"]), ["quick", "slow", "old", "running"]);
+        assert_eq!(sorted(&["duration", "-r"]), ["slow", "quick", "old", "running"]);
+    }
+
+    #[test]
+    fn empty_text_is_no_lines() {
+        let empty = input_value(b"").unwrap();
+        assert_eq!(exec("length", &[], empty.clone()).unwrap(), Value::Int(0));
+        assert_eq!(exec("lines", &[], empty.clone()).unwrap(), Value::List(vec![]));
+        assert_eq!(exec("count-by", &[], empty.clone()).unwrap(), Value::List(vec![]));
+        assert_eq!(exec("where", &["a".into(), "==".into(), "b".into()], empty.clone()).unwrap(), Value::List(vec![]));
+        assert_eq!(exec("to", &["csv".into()], empty).unwrap(), s(""));
+        assert_eq!(input_value(b"a\n").unwrap(), s("a\n"));
+        // nothing piped in at all is still an error
+        assert!(exec("length", &[], Value::Nothing).unwrap_err().contains("no input"));
+    }
+
+    #[test]
+    fn known_columns_match_the_real_ones() {
+        let d = std::env::temp_dir().join(format!("oxsh-cols-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("f"), "").unwrap();
+        let _ = std::os::unix::fs::symlink("f", d.join("l"));
+        let dir = d.to_string_lossy().to_string();
+        let words = |w: &[&str]| w.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for args in [vec![dir.clone()], vec!["-l".to_string(), dir.clone()]] {
+            let real = column_names(&ls(&args).unwrap());
+            let mut argv = vec!["ls".to_string()];
+            argv.extend(args);
+            assert_eq!(columns_of(&[argv]).unwrap(), real);
+        }
+        assert_eq!(columns_of(&[words(&["ps"])]).unwrap(), column_names(&ps().unwrap()));
+        assert_eq!(columns_of(&[words(&["du"])]).unwrap(), ["name", "size"]);
+        // the commands after the source
+        let after = |rest: &[&str]| columns_of(&[words(&["du"]), words(rest)]);
+        assert_eq!(after(&["select", "size"]).unwrap(), ["size"]);
+        assert_eq!(after(&["reject", "size"]).unwrap(), ["name"]);
+        assert_eq!(after(&["count-by", "count"]).unwrap(), ["count", "rows"]);
+        assert_eq!(after(&["count-by"]).unwrap(), ["value", "count"]);
+        assert_eq!(after(&["sort-by", "size", "-r"]).unwrap(), ["name", "size"]);
+        assert_eq!(after(&["get", "name"]), None);
+        assert_eq!(columns_of(&[words(&["ps", "aux"])]), None);
+        assert_eq!(columns_of(&[words(&["cat", "x"])]), None);
+        // a CSV header, with a quoted name over two lines
+        assert_eq!(csv_header("\nname,\"a\nb\",c\n1,2,3\n", ','), ["name", "a\nb", "c"]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 

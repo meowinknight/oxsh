@@ -2,6 +2,19 @@
 
 oxsh follows [semantic versioning](https://semver.org/): while it's 0.x, a new minor version (0.3.0) adds features and a patch version (0.3.1) fixes bugs.
 
+## v0.5.0: history as data, smarter completion
+
+- **History remembers more:** when each command started, how long it took and its exit status. A command is saved when it starts and again when it finishes, so one that never finishes (`exec vim`, a closed terminal) is still kept. Old history files keep working: their entries are kept exactly as they are and just have no time.
+- **`history` is a table** with `command`, `when`, `duration` and `status`: `history | where command =~ git`, `history | where when < 1day | count-by status`, `history | last 10`. Piped into a normal program or a file it's the numbered list it always was, so `history | grep git` still works.
+- **Tab completes column names** after `where`, `sort-by`, `select`, `reject`, `get` and `count-by`, and after `{` in `each`, for pipelines that start with `ls`, `ps`, `du`, `sys`, `history` or `open file.csv/.tsv/.json` (oxsh reads the file's header). `select` and `reject` are followed along the way.
+- **Tab completes** the operators after `where <column>`, the formats after `from` and `to`, and `sum`/`avg`/`min`/`max` after `math`. After `cd`, only folders are offered.
+- Fixed: `NAME=value` before a builtin or data command (`X=1 eval 'echo $X'`, `G=hi each 'echo $G {}'`) now sets `NAME` for that command, like it already did for functions and programs.
+- Fixed: empty text piped into a data command gives an empty result instead of a "no input" error: `printf '' | length` is 0, and `grep x file | lines` is empty when nothing matched.
+- `sort-by` puts empty values last, also with `-r`, so `history | sort-by duration -r` starts with the slowest command, not the ones without a duration.
+- `math` skips empty values, and `math sum` of nothing is 0.
+- After `if`, `then`, `do`, `!` or `NAME=value`, Tab still knows which command it's completing for (`then cd ⇥` offers only folders).
+- `history --help` shows its help page, and an option `history` doesn't know is an error instead of being ignored.
+
 ## v0.4.0: help that teaches
 
 - **`help <command>`** shows a short page for every builtin, data command and keyword (`if`, `for`, `while`, `case`, `function`): what it does, its usage, a few plain sentences, examples with comments, and related commands. Tab completes the name.

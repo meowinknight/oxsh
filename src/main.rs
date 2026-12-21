@@ -225,17 +225,47 @@ fn interactive_loop(sh: &mut Shell) {
                 }
             }
         };
-        let trimmed = source.trim();
-        if !trimmed.is_empty() && !source.starts_with(' ') && sh.history.last().map(String::as_str) != Some(trimmed) {
-            sh.history.push(trimmed.to_string());
-            history::append(trimmed);
-        }
+        let recorded = record_start(sh, &source);
+        let started = std::time::Instant::now();
         sh.warned_stopped_jobs = false;
         if let Some(list) = list {
             sh.run_list(&list);
             if matches!(sh.flow, Flow::Break(_) | Flow::Continue(_) | Flow::Return) {
                 sh.flow = Flow::None;
             }
+        }
+        if let Some(index) = recorded {
+            record_end(sh, index, started.elapsed().as_secs() as i64);
+        }
+    }
+}
+
+/// Adds a command to the history before it runs (so `history` shows it too), with the
+/// time it started, and saves it to the file right away (so it's kept even if it never
+/// finishes, like `exec vim`). Returns its index, or None when it isn't saved: blank
+/// lines, commands that start with a space, and repeats of the one before.
+fn record_start(sh: &mut Shell, source: &str) -> Option<usize> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() || source.starts_with(' ') || sh.history.last().map(|e| e.command.as_str()) == Some(trimmed) {
+        return None;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).ok();
+    let entry = history::Entry { when: now, ..history::Entry::plain(trimmed) };
+    history::append(&entry);
+    sh.history.push(entry);
+    Some(sh.history.len() - 1)
+}
+
+/// Fills in how long the command took and its status, and saves that to the history
+/// file too. Nothing is saved if the command cleared the history (`history -c`).
+fn record_end(sh: &mut Shell, index: usize, seconds: i64) {
+    let status = sh.last_status;
+    if let Some(e) = sh.history.get_mut(index) {
+        e.duration = Some(seconds);
+        e.status = Some(status);
+        // without a start time it was saved in the old format, once
+        if e.when.is_some() {
+            history::append(e);
         }
     }
 }

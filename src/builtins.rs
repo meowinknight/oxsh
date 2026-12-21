@@ -486,15 +486,28 @@ fn kill(sh: &mut Shell, args: &[String]) -> i32 {
     status
 }
 
+/// `history`: the numbered commands as text (on a terminal or into a data command,
+/// `history` is a table instead; see `data::run`). `-c` clears it, also on disk.
 fn history(sh: &mut Shell, args: &[String]) -> i32 {
-    if args.first().map(String::as_str) == Some("-c") {
-        sh.history.clear();
-        crate::history::clear_file();
-        return 0;
+    match args.first().map(String::as_str) {
+        Some("-c") => {
+            sh.history.clear();
+            crate::history::clear_file();
+            return 0;
+        }
+        Some("--help") => {
+            crate::help::print_page("history");
+            return 0;
+        }
+        Some(a) => {
+            err(&format!("history: unknown option: {a} (history shows the commands, history -c clears them)"));
+            return 2;
+        }
+        None => {}
     }
     let width = sh.history.len().to_string().len();
     for (i, h) in sh.history.iter().enumerate() {
-        out(&format!("{:>width$}  {}\n", i + 1, h.replace('\n', "\n        ")));
+        out(&format!("{:>width$}  {}\n", i + 1, h.command.replace('\n', "\n        ")));
     }
     0
 }

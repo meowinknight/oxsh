@@ -94,6 +94,175 @@ impl Shell {
     }
 }
 
+/// The operators of `where`.
+const WHERE_OPS: &[&str] = &["==", "!=", "<", "<=", ">", ">=", "=~", "!~", "starts-with", "ends-with"];
+
+impl Shell {
+    /// Completions that depend on the command the word belongs to: the formats after
+    /// `from` and `to`, the operations after `math`, the operators after `where
+    /// <column>`, and column names after `where`, `sort-by`, `select`, `reject`, `get`,
+    /// `count-by` and inside `{` in `each`. None means "complete normally".
+    fn argument_candidates(&self, before: &[char], raw: &str, word: &str) -> Option<Vec<String>> {
+        let text: String = before.iter().collect();
+        let mut stages = pipeline_words(&text);
+        let current = stages.pop()?;
+        let (name, args) = current.split_first()?;
+        if self.functions.contains_key(name) || self.aliases.contains_key(name) {
+            return None;
+        }
+        let pick = |list: &[&str]| -> Vec<String> {
+            list.iter().filter(|w| w.starts_with(word)).map(|w| format!("{w} ")).collect()
+        };
+        let first_arg = args.is_empty();
+        match name.as_str() {
+            "from" if first_arg => return Some(pick(&["json", "csv", "tsv", "lines"])),
+            "to" if first_arg => return Some(pick(&["json", "csv", "tsv", "md", "text"])),
+            "math" if first_arg => return Some(pick(&["sum", "avg", "min", "max"])),
+            "detect" if first_arg => return Some(pick(&["columns"])),
+            "where" if args.len() == 1 => return Some(pick(WHERE_OPS)),
+            _ => {}
+        }
+        // `each echo {na`: the text up to and including the brace, and the name so far
+        let placeholder = if name == "each" { open_placeholder(raw) } else { None };
+        let column_spot = match name.as_str() {
+            "where" | "get" | "count-by" => first_arg,
+            "sort-by" => !word.starts_with('-') && args.iter().all(|a| a.starts_with('-')),
+            "select" | "reject" => true,
+            _ => false,
+        };
+        if !column_spot && placeholder.is_none() {
+            return None;
+        }
+        // the stages before this one decide which columns arrive here
+        if stages
+            .iter()
+            .any(|s| s.first().is_none_or(|w| self.functions.contains_key(w) || self.aliases.contains_key(w)))
+        {
+            return None;
+        }
+        let stages: Vec<Vec<String>> =
+            stages.iter().map(|s| s.iter().map(|w| self.expand_tilde_simple(w)).collect()).collect();
+        let cols = crate::data::columns_of(&stages)?;
+        if let Some((head, prefix)) = placeholder {
+            return Some(cols.iter().filter(|c| c.starts_with(prefix)).map(|c| format!("{head}{c}}}")).collect());
+        }
+        let listed = |c: &String| matches!(name.as_str(), "select" | "reject") && args.contains(c);
+        Some(cols.iter().filter(|c| c.starts_with(word) && !listed(c)).map(|c| escape_for_shell(c) + " ").collect())
+    }
+}
+
+/// Splits the text before the cursor into the words of each stage of the pipeline the
+/// cursor is in (quotes and backslashes removed). The last stage is the one being
+/// typed. Redirections and their targets are left out, except a lone `<` or `>` right
+/// after `where <column>`, which is its operator.
+fn pipeline_words(text: &str) -> Vec<Vec<String>> {
+    // each token: (text, is it an operator like > or 2>)
+    let mut stages: Vec<Vec<(String, bool)>> = vec![Vec::new()];
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars().peekable();
+    let end_word = |stages: &mut Vec<Vec<(String, bool)>>, word: &mut String, in_word: &mut bool| {
+        if *in_word {
+            stages.last_mut().unwrap().push((std::mem::take(word), false));
+            *in_word = false;
+        }
+    };
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some('"') if ch == '\\' => word.extend(chars.next()),
+            Some(_) => word.push(ch),
+            None => match ch {
+                '\\' => {
+                    word.extend(chars.next());
+                    in_word = true;
+                }
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_word = true;
+                }
+                '|' if chars.peek() != Some(&'|') => {
+                    end_word(&mut stages, &mut word, &mut in_word);
+                    stages.push(Vec::new());
+                }
+                // a new command: forget the pipeline so far
+                '|' | ';' | '&' | '\n' | '(' | ')' => {
+                    if ch == '|' || (ch == '&' && chars.peek() == Some(&'&')) {
+                        chars.next();
+                    }
+                    word.clear();
+                    in_word = false;
+                    stages = vec![Vec::new()];
+                }
+                '<' | '>' => {
+                    // `2>`: the number belongs to the redirection
+                    if in_word && word.chars().all(|d| d.is_ascii_digit()) {
+                        word.clear();
+                        in_word = false;
+                    }
+                    end_word(&mut stages, &mut word, &mut in_word);
+                    let mut op = String::from(ch);
+                    while let Some(&n) = chars.peek().filter(|n| matches!(n, '<' | '>' | '&' | '=')) {
+                        op.push(n);
+                        chars.next();
+                    }
+                    stages.last_mut().unwrap().push((op, true));
+                }
+                c if c.is_whitespace() => end_word(&mut stages, &mut word, &mut in_word),
+                c => {
+                    word.push(c);
+                    in_word = true;
+                }
+            },
+        }
+    }
+    stages
+        .into_iter()
+        .map(|tokens| {
+            let is_where = tokens.first().is_some_and(|t| t.0 == "where" && !t.1);
+            let mut words = Vec::new();
+            let mut skip_target = false;
+            for (i, (t, op)) in tokens.into_iter().enumerate() {
+                if op && is_where && i == 2 {
+                    words.push(t);
+                } else if op {
+                    skip_target = true;
+                } else if std::mem::take(&mut skip_target) {
+                    continue;
+                } else {
+                    words.push(t);
+                }
+            }
+            // `then ls`, `! ls`, `X=1 ls`: the command is ls
+            let lead = words.iter().take_while(|w| is_keyword_before_command(w) || is_assignment(w)).count();
+            words.split_off(lead)
+        })
+        .collect()
+}
+
+/// Keywords that can come before a command: `if ls | where …`, `then cd …`.
+fn is_keyword_before_command(w: &str) -> bool {
+    matches!(w, "if" | "then" | "elif" | "else" | "while" | "until" | "do" | "!" | "{")
+}
+
+/// `NAME=value` before a command.
+fn is_assignment(w: &str) -> bool {
+    w.split_once('=').is_some_and(|(name, _)| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// In `each`, an unfinished `{column` at the end of the word: the text up to and
+/// including the `{`, and the column name typed so far. `${var` isn't one.
+fn open_placeholder(raw: &str) -> Option<(&str, &str)> {
+    let i = raw.rfind('{')?;
+    let name = &raw[i + 1..];
+    let ok = name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.')) && !raw[..i].ends_with('$');
+    ok.then(|| (&raw[..=i], name))
+}
+
 impl Helper for Shell {
     fn highlight(&self, line: &str) -> String {
         let c: Vec<char> = line.chars().collect();
@@ -221,7 +390,7 @@ impl Helper for Shell {
             return None;
         }
         // newest history entry that extends what's typed
-        for e in self.history.iter().rev() {
+        for e in self.history.iter().rev().map(|e| &e.command) {
             if e.len() > line.len() && e.starts_with(line) && !e.contains('\n') {
                 return Some(e[line.len()..].to_string());
             }
@@ -268,6 +437,8 @@ impl Helper for Shell {
             names.sort();
             names.dedup();
             cands = names.into_iter().map(|n| escape_for_shell(n) + " ").collect();
+        } else if let Some(found) = self.argument_candidates(&c[..start], &raw, &word) {
+            cands = found;
         } else if self.in_command_position(&c[..start])
             && !word.contains('/')
             && !word.starts_with('~')
@@ -285,6 +456,10 @@ impl Helper for Shell {
             cands = names.into_iter().map(|n| escape_for_shell(&n) + " ").collect();
         } else {
             let only_exec = self.in_command_position(&c[..start]);
+            // cd and pushd only take folders
+            let before: String = c[..start].iter().collect();
+            let only_dirs = !only_exec
+                && pipeline_words(&before).last().and_then(|s| s.first()).is_some_and(|w| w == "cd" || w == "pushd");
             let (dir_typed, prefix) = match word.rfind('/') {
                 Some(k) => (&word[..=k], &word[k + 1..]),
                 None => ("", word.as_str()),
@@ -300,6 +475,7 @@ impl Helper for Shell {
                     })
                     .filter(|(n, _)| n.starts_with(prefix) && (!n.starts_with('.') || prefix.starts_with('.')))
                     .filter(|(n, d)| !only_exec || *d || crate::sys::is_executable(&format!("{dir_real}/{n}")))
+                    .filter(|(_, d)| !only_dirs || *d)
                     .collect();
                 entries.sort();
                 // `~/` stays as typed; the rest is escaped
@@ -313,8 +489,8 @@ impl Helper for Shell {
         Completion { start, candidates: cands }
     }
 
-    fn history(&self) -> &[String] {
-        &self.history
+    fn history(&self) -> Vec<&str> {
+        self.history.iter().map(|e| e.command.as_str()).collect()
     }
 }
 
@@ -524,6 +700,106 @@ mod tests {
         // only the first argument of help itself
         assert!(!sh.complete("echo help ke", 12).candidates.contains(&"keys ".to_string()));
         assert!(!sh.complete("help keys ke", 12).candidates.contains(&"keys ".to_string()));
+    }
+
+    /// The candidates for completing at the end of `line`.
+    fn complete_end(sh: &Shell, line: &str) -> Vec<String> {
+        sh.complete(line, line.chars().count()).candidates
+    }
+
+    #[test]
+    fn splits_pipelines_into_words() {
+        let w = |t: &str| pipeline_words(t);
+        assert_eq!(w("ls -l | where 'a b' > "), [vec!["ls", "-l"], vec!["where", "a b", ">"]]);
+        assert_eq!(w("cd x; ls 2>/dev/null | sort-by "), [vec!["ls"], vec!["sort-by"]]);
+        assert_eq!(w("a || ls | get "), [vec!["ls"], vec!["get"]]);
+        assert_eq!(w("ls | where size > 1kb > out | "), [vec!["ls"], vec!["where", "size", ">", "1kb"], vec![]]);
+        assert_eq!(w("ls | each 'echo "), [vec!["ls"], vec!["each"]]);
+        // keywords and assignments before the command are left out
+        assert_eq!(w("if true; then ls -l | where "), [vec!["ls", "-l"], vec!["where"]]);
+        assert_eq!(w("X=1 Y=2 cd "), [vec!["cd"]]);
+        assert_eq!(w("! history | get "), [vec!["history"], vec!["get"]]);
+        assert_eq!(w("ls | where a=b "), [vec!["ls"], vec!["where", "a=b"]]);
+    }
+
+    #[test]
+    fn completes_columns_of_known_data() {
+        let sh = Shell::new("oxsh".into(), vec![]);
+        assert_eq!(complete_end(&sh, "ls | where s"), ["size "]);
+        assert_eq!(complete_end(&sh, "ls | where "), ["name ", "type ", "size ", "modified "]);
+        assert!(complete_end(&sh, "ls -la | sort-by ").contains(&"user ".to_string()));
+        assert!(!complete_end(&sh, "ls | sort-by ").contains(&"user ".to_string()));
+        assert_eq!(complete_end(&sh, "ps | sort-by -r m"), ["mem "]);
+        assert_eq!(complete_end(&sh, "du | get "), ["name ", "size "]);
+        assert_eq!(complete_end(&sh, "history | where c"), ["command "]);
+        assert!(complete_end(&sh, "sys | get ").contains(&"kernel ".to_string()));
+        // select and reject change the columns that come after them
+        assert_eq!(complete_end(&sh, "ls | select name size | sort-by "), ["name ", "size "]);
+        assert_eq!(complete_end(&sh, "ls | reject type modified | first 2 | get "), ["name ", "size "]);
+        assert_eq!(complete_end(&sh, "ps | count-by user | sort-by "), ["user ", "count "]);
+        // columns already listed aren't offered again
+        assert_eq!(complete_end(&sh, "ls | select name "), ["type ", "size ", "modified "]);
+        // each: inside {
+        assert_eq!(complete_end(&sh, "ls | each echo {n"), ["{name}"]);
+        assert_eq!(complete_end(&sh, "ls | each 'mv {name} old/{s"), ["old/{size}"]);
+        // unknown data: normal completion (files here), not columns
+        let files = complete_end(&sh, "cat x | where ");
+        assert!(!files.contains(&"size ".to_string()));
+        assert!(!complete_end(&sh, "ls | get name | where ").contains(&"size ".to_string()));
+        assert!(!complete_end(&sh, "^ls | where ").contains(&"size ".to_string()));
+    }
+
+    #[test]
+    fn completes_columns_of_files() {
+        let d = std::env::temp_dir().join(format!("oxsh-complete-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("people.csv"), "name,age,\"home town\"\nann,31,Oslo\n").unwrap();
+        std::fs::write(d.join("t.tsv"), "a\tb\n1\t2\n").unwrap();
+        std::fs::write(d.join("cfg.json"), r#"{"scripts": {}, "version": "1"}"#).unwrap();
+        let sh = Shell::new("oxsh".into(), vec![]);
+        let at = |f: &str, rest: &str| complete_end(&sh, &format!("open {} | {rest}", d.join(f).display()));
+        assert_eq!(at("people.csv", "where "), ["name ", "age ", "home\\ town "]);
+        assert_eq!(at("t.tsv", "select "), ["a ", "b "]);
+        assert_eq!(at("cfg.json", "get "), ["scripts ", "version "]);
+        assert!(!at("people.csv --raw", "get ").contains(&"age ".to_string()));
+        // names with spaces and quotes, typed quoted or escaped
+        std::fs::write(d.join("it's my.csv"), "x,y\n").unwrap();
+        let dir = d.display();
+        assert_eq!(complete_end(&sh, &format!("open \"{dir}/it's my.csv\" | get ")), ["x ", "y "]);
+        assert_eq!(complete_end(&sh, &format!("open {dir}/it\\'s\\ my.csv | get ")), ["x ", "y "]);
+        // a folder, or a named pipe (reading it would wait forever): no columns
+        std::fs::create_dir_all(d.join("folder.csv")).unwrap();
+        assert!(!at("folder.csv", "get ").contains(&"x ".to_string()));
+        if std::process::Command::new("mkfifo").arg(d.join("pipe.csv")).status().is_ok_and(|s| s.success()) {
+            assert!(!at("pipe.csv", "get ").contains(&"x ".to_string()));
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn completes_sub_words_and_operators() {
+        let sh = Shell::new("oxsh".into(), vec![]);
+        assert_eq!(complete_end(&sh, "cat x | from j"), ["json "]);
+        assert_eq!(complete_end(&sh, "ls | to "), ["json ", "csv ", "tsv ", "md ", "text "]);
+        assert_eq!(complete_end(&sh, "ls | get size | math a"), ["avg "]);
+        assert_eq!(
+            complete_end(&sh, "ls | where size "),
+            WHERE_OPS.iter().map(|o| format!("{o} ")).collect::<Vec<_>>()
+        );
+        assert_eq!(complete_end(&sh, "ls | where name ="), ["== ", "=~ "]);
+        assert_eq!(complete_end(&sh, "cat x | where it s"), ["starts-with "]);
+    }
+
+    #[test]
+    fn cd_completes_folders_only() {
+        let d = std::env::temp_dir().join(format!("oxsh-cd-complete-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("dir-a")).unwrap();
+        std::fs::write(d.join("dir-file"), "").unwrap();
+        let sh = Shell::new("oxsh".into(), vec![]);
+        let base = format!("{}/dir-", d.display());
+        assert_eq!(complete_end(&sh, &format!("cd {base}")), [format!("{base}a/")]);
+        assert_eq!(complete_end(&sh, &format!("ls {base}")).len(), 2);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

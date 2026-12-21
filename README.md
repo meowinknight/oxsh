@@ -5,7 +5,7 @@
 oxsh is an interactive shell written in Rust. It brings together the two things modern shells do best:
 
 - **Usability, like [fish](https://fishshell.com/).** It's nice to use from the first minute with no setup: syntax highlighting as you type, grey autosuggestions from your history, Tab completion, a git-aware prompt, readable errors and "did you mean" hints.
-- **Data, like [nushell](https://www.nushell.sh/).** `ls`, `ps`, `du`, `sys` and `open file.json` give you real tables that you filter and sort with plain words: `ls | where size > 10mb | sort-by modified`. File sizes are sizes, dates are dates and durations are durations, and the output is drawn as clean tables.
+- **Data, like [nushell](https://www.nushell.sh/).** `ls`, `ps`, `du`, `sys`, `history` and `open file.json` give you real tables that you filter and sort with plain words: `ls | where size > 10mb | sort-by modified`. File sizes are sizes, dates are dates and durations are durations, and the output is drawn as clean tables.
 - **Without nushell's learning curve.** There are no closures, type annotations or new language to learn. Commands you already know (`cd`, `grep`, `git`, `$(…)`, `&&`, `for … do … done`) work the way you expect, and normal programs still get normal text, so `ls | grep` and copy-pasted commands from the internet just work.
 - **No dependencies at all.** The line editor, glob matcher, arithmetic evaluator, job control and every system call binding are written from scratch on top of Rust's standard library. `Cargo.toml` has an empty `[dependencies]` section.
 
@@ -37,7 +37,7 @@ oxsh: job 1 'sleep 100' has stopped (fg to resume)
 meow@arch ~/oxsh (main) [148] ❯ fg
 ```
 
-> **Status: early (0.4).** oxsh is young. It's fine for everyday interactive use, the table commands and small scripts. For important scripts, keep using `#!/bin/bash` for now (see [Differences from POSIX sh and bash](#differences-from-posix-sh-and-bash)).
+> **Status: early (0.5).** oxsh is young. It's fine for everyday interactive use, the table commands and small scripts. For important scripts, keep using `#!/bin/bash` for now (see [Differences from POSIX sh and bash](#differences-from-posix-sh-and-bash)).
 
 ---
 
@@ -280,6 +280,18 @@ Suggestions come from:
 - **In command position** (the first word, or after `|`, `;`, `&&`, `if`, `then`, `do`, …): builtins, functions, aliases and every executable on `PATH`. The `PATH` list is cached and refreshed every 5 seconds or when `PATH` changes.
 - **Paths**: anything containing `/`, starting with `.` or `~`, or not in command position. Directories get a trailing `/` so you can keep tabbing deeper. In command position, only executables and directories are offered.
 - **Variables**: a word starting with `$` completes to variable names.
+- **Folders after `cd`**: only directories are offered.
+- **Column names** after `| where `, `| sort-by `, `| select `, `| reject `, `| get ` and `| count-by `, and after `{` in an `each` command, when oxsh can tell which columns will arrive there without running anything: the pipeline starts with `ls` (with `-l`: mode, user, group, target too), `ps`, `du`, `sys`, `history` or `open` on a `.csv`, `.tsv` or `.json` file (oxsh reads the file's header line or top-level keys), followed by data commands. `select`, `reject` and `count-by` change the columns along the way, so `ls | select name size | sort-by ` offers `name` and `size`. When the columns can't be known (after `get`, `from`, or a normal program), Tab completes file names as usual.
+- **Operators** after `where <column> `: `==`, `!=`, `<`, `<=`, `>`, `>=`, `=~`, `!~`, `starts-with`, `ends-with`.
+- **Sub-words**: the formats after `from ` and `to `, `sum`/`avg`/`min`/`max` after `math `, `columns` after `detect `, and help pages after `help `.
+
+```text
+❯ ls | where s⇥          →  ls | where size 
+❯ ls | where size ⇥      →  ==  !=  <  <=  >  >=  =~  !~  starts-with  ends-with
+❯ open people.csv | sort-by ⇥
+name  age  city
+❯ ls | each echo {n⇥     →  ls | each echo {name}
+```
 
 Behavior:
 - **One match** → it's inserted, followed by a space, or by `/` for a directory.
@@ -291,11 +303,33 @@ Special characters in completed names (spaces, quotes, `$`, `*`, parentheses, �
 
 ### History
 
-- Every command you run is saved to `~/.local/share/oxsh/history` (or `$XDG_DATA_HOME/oxsh/history`), one per line. Multi-line commands are stored on one line, with newlines written as `\n`.
-- It's written **immediately** after each command, so several open terminals all add to the same history and nothing is lost if a terminal crashes.
+- Every command you run is saved to `~/.local/share/oxsh/history` (or `$XDG_DATA_HOME/oxsh/history`), one per line, together with **when it started, how long it took and its exit status**. Multi-line commands are stored on one line, with newlines written as `\n`.
+- It's written **immediately**: once when a command starts and once more when it finishes, so several open terminals all add to the same history, and a command is kept even if it never finishes (`exec vim`, or a terminal that's closed while it runs).
+- **The file format**: `\@1734790000 3 0 git push` means "started at Unix time 1734790000, ran 3 seconds, status 0". The line written when a command starts has `-` for the duration and status (`\@1734790000 - - git push`); when the file is read, the line written when it finished takes its place. Lines without the `\@` prefix are commands saved by oxsh before 0.5.0; they still load and are kept exactly as they are (also when the file is trimmed), so an old history file keeps working (those entries just have no time, duration or status).
 - **Commands that start with a space are not saved**, which is handy for commands containing secrets. Repeating the previous command doesn't add a duplicate.
-- The file is trimmed to the newest 10,000 entries on startup.
-- `history` lists it, and `history -c` clears it (both in memory and on disk).
+- oxsh keeps the newest 10,000 entries. The file is trimmed to them on startup once it has grown past 20,000 lines.
+- `history -c` clears it (both in memory and on disk).
+- `history` shows it **as a table** with the columns `command`, `when`, `duration` and `status`, so you can filter it like any other data. The command that's running right now (the `history` command itself) is in it too, with no duration or status yet. Piped into a normal program or sent to a file, `history` is the old numbered list, so `history | grep git` still works.
+
+```sh
+history | where command starts-with docker     # every docker command
+history | last 10                              # the last 10 commands
+history | where status > 0 | last 5            # the last 5 that failed
+history | where when < 1day | count-by status  # how today went
+history | sort-by duration -r | first 5        # the slowest commands
+history | where when < 1hr | get command > recent.txt
+```
+
+```text
+❯ history | where command starts-with cargo | last 3
+╭───┬───────────────────────┬─────────────┬──────────┬────────╮
+│ # │ command               │ when        │ duration │ status │
+├───┼───────────────────────┼─────────────┼──────────┼────────┤
+│ 0 │ cargo build --release │ 2 days ago  │      42s │      0 │
+│ 1 │ cargo test            │ 3 mins ago  │      12s │    101 │
+│ 2 │ cargo test            │ 20 secs ago │       9s │      0 │
+╰───┴───────────────────────┴─────────────┴──────────┴────────╯
+```
 - Set `OXSH_HISTFILE=/some/path` to use a different file.
 
 **Searching history:**
@@ -394,6 +428,7 @@ open data.json | get users.0.name         # dig into a JSON file
 open sales.csv | where amount > 100 | to json > big-sales.json
 ps | count-by user                        # how many processes each user runs
 du | sort-by size -r                      # what takes the space here
+history | where command =~ git            # the commands you ran are a table too
 ls | where name ends-with .bak | each rm {name}   # run a command for every row
 sys                                       # os, uptime, memory, load
 ```
@@ -422,22 +457,23 @@ A single **record** (one row, e.g. `ls | first`) is shown as a two-column key/va
 | `ps` | processes: pid, ppid, name, status, user, cpu, mem, time, command (read from `/proc`). `cpu` is the percent of one CPU used right now (measured over 0.2 seconds), `time` the CPU time used so far. |
 | `open file [--raw]` | reads a file: `.json`, `.csv` and `.tsv` become data, anything else is text. `--raw` always gives text. |
 | `sys` | facts about this machine as a record: host, os, kernel, uptime, cpus, load (1-minute average), memory, memory_used, memory_free, and swap, swap_used if you have swap. Anything that can't be read is left out. |
+| `history` | the commands you ran: command, when (the time it started), duration and status. It's a builtin: a table on the terminal or into a data command, the old numbered text into a normal program or a file. Commands from before 0.5.0 have only the command. |
 | `du [paths…]` | disk usage: name and size, where the size of a folder is the total length of all files inside it (symlinks aren't followed, hard-linked files count once). With no paths, every entry of the current folder, hidden ones too. Unreadable folders are skipped, with a note saying how many. |
 | `where <column> <op> <value>` | keeps the rows that match ([details below](#where-filtering-rows)) |
 | `select col…` | keeps only these columns, in this order |
 | `reject col…` | drops these columns |
-| `sort-by [col] [-r]` | sorts by a column (or by the values, for a plain list). Numbers, sizes and dates sort as numbers, text alphabetically (ignoring case). `-r` reverses. |
+| `sort-by [col] [-r]` | sorts by a column (or by the values, for a plain list). Numbers, sizes and dates sort as numbers, text alphabetically (ignoring case). Empty values go last. `-r` reverses (empty values still go last). |
 | `reverse` | reverses the order |
 | `first [n]`, `last [n]` | without `n`: the first/last row itself; with `n`: a table of the first/last n rows |
 | `skip [n]` | drops the first n rows (default 1) |
 | `get path` | `get name` → the name column as a list; `get 0` → the first row; `get users.0.email` → digs into nested data |
-| `length` | the number of rows (or of lines, for text) |
+| `length` | the number of rows (or of lines, for text; empty text is 0) |
 | `uniq` | removes duplicate rows |
 | `count-by [col]` | each distinct value of a column and how many rows had it, most common first: `ps \| count-by user`. Without a column it counts the values of a plain list, or the lines of text: `cat log \| count-by`. |
 | `each command` | runs a command once for every row, with `{col}` replaced by that row's value ([details below](#each-a-command-for-every-row)) |
 | `columns` | the column names |
 | `describe` | what kind of data it is: `table<name: string, size: filesize> (9 rows)` |
-| `math sum\|avg\|min\|max` | over a list of numbers, sizes or durations: `ls \| get size \| math sum` |
+| `math sum\|avg\|min\|max` | over a list of numbers, sizes or durations: `ls \| get size \| math sum`. Empty values are skipped; the sum of nothing is 0. |
 | `lines` | splits text into a list of lines |
 | `detect columns` | turns column-aligned text into a table, using the first line's words as headers (the last column gets the rest of each line): `ps aux \| detect columns` |
 | `from json\|csv\|tsv\|lines` | parses text into data |
@@ -542,6 +578,7 @@ Use `to json`, `to csv` or `to md` when you want a specific format.
 - **`ls`, `ps` and `du` give tables** when their output goes to the terminal or into another data command, and their options are ones the table version understands (`ls -l -a -t -S -r -d`, any combination; `ps` with no options; `du` with paths but no options).
 - **Otherwise they're the normal programs:** `ls | grep foo`, `ls | wc -l`, `ls > files.txt`, `ls -1`, `ls --color`, `ps aux`, `du -sh *`.
 - **`uniq` and `last`** are the data versions only when data is piped into them (`ls | last 3`). `sort file | uniq` is the normal `uniq`, and `last` alone is the login history.
+- **`history`** is a builtin, not a program, but it works the same way: a table on the terminal or into a data command (`history | where …`), the numbered list it always was into a normal program or a file (`history | grep git`, `history > old.txt`). `history -c` clears it.
 - **`^name` always runs the normal program**, like in nushell: `^ls`, `^ps -ef`. It also skips functions and aliases with that name.
 - A function or alias with the same name always wins.
 
@@ -566,6 +603,10 @@ ps | sort-by cpu -r | first 5 | select name cpu time
 
 # how many processes each user runs
 ps | count-by user
+
+# what did I run yesterday that failed? and which commands are slow?
+history | where when < 2day | where status > 0
+history | sort-by duration -r | first 10 | select command duration
 
 # the biggest folders here, and the 5 biggest in your home
 du | sort-by size -r
@@ -612,7 +653,8 @@ cmd1 && cmd2                  # run cmd2 only if cmd1 succeeded
 cmd1 || cmd2                  # run cmd2 only if cmd1 failed
 cmd1 ; cmd2                   # run one after the other (a newline works the same)
 cmd &                         # run in the background
-NAME=value cmd                # set NAME in cmd's environment only
+NAME=value cmd                # set NAME in cmd's environment only (works for builtins,
+                              #   functions and data commands too: X=1 eval 'echo $X')
 NAME=value                    # set a shell variable
 ```
 
@@ -959,7 +1001,7 @@ Run `help` to list these, `help name` for a page with examples (`help cd`, `help
 | `bg [%job]` | continue a stopped job in the background |
 | `wait [pid\|%job…]` | wait for background jobs (all of them by default) |
 | `kill [-SIG] pid\|%job…` | send a signal (default TERM); `kill -l` lists signals. Accepts `-9`, `-KILL`, `-SIGKILL`, `-s KILL`. |
-| `history [-c]` | list (or clear) the command history |
+| `history [-c]` | the command history as a table: command, when, duration, status (`-c` clears it); plain numbered text into a normal program or a file |
 | `true`, `false`, `:` | succeed, fail, succeed |
 | `help [name]` | with no name: every command, grouped. `help name`: what a builtin, data command or keyword (`if`, `for`, `while`, `case`, `function`) does, with examples. Topics: `help keys`, `help tables`, `help config`. |
 
@@ -1071,7 +1113,7 @@ oxsh: unknown command: gti (did you mean 'git'?)
 
 The deliberate differences:
 
-1. **Data commands** (see [Tables and data](#tables-and-data)): `ls` and `ps` print tables when their output goes to a terminal or a data command, and `where` treats `<`/`>` after its column name as comparisons. `^name` runs the program `name`.
+1. **Data commands** (see [Tables and data](#tables-and-data)): `ls`, `ps`, `du` and `history` print tables when their output goes to a terminal or a data command, and `where` treats `<`/`>` after its column name as comparisons. `^name` runs the program `name`.
 
 1. **Variables are never word-split or globbed** (see [Word splitting](#word-splitting-the-rules)). `$(…)` still splits on whitespace. `IFS` is not used.
 2. **A syntax error anywhere means nothing runs**: whole scripts are parsed before running.
@@ -1113,8 +1155,8 @@ src/
 ├── builtins.rs     cd, export, read, kill, jobs, … (everything in the builtin table)
 ├── help.rs         every help page and topic, the grouped overview, the one-time welcome
 ├── editor.rs       the line editor: raw mode, key decoding, redraw, history search, completion menu
-├── interactive.rs  highlighting, completion and autosuggestion logic; the prompt
-└── history.rs      the history file
+├── interactive.rs  highlighting, completion (also of column names) and autosuggestion logic; the prompt
+└── history.rs      the history file (with when, duration and status) and the history table
 tests/
 └── scripts.rs      end-to-end tests that run the real binary
 ```
@@ -1151,7 +1193,7 @@ tests/
 
 ### How data travels through a pipeline
 
-Every stage of a pipeline is its own process, so tables can't just be handed from one command to the next in memory. Before forking, the shell looks at the whole pipeline and decides which stages run as data commands. Each child is told whether the **next** stage is one. A data command whose output feeds another data command writes a small marker (an ASCII record separator plus `OXSH-DATA`) followed by JSON, where file sizes, dates and durations are kept as tagged values so they survive the trip. The receiving command sees the marker and parses the data back. Anything without the marker is treated as text. A data command whose output goes anywhere else renders a table for a terminal, or plain text otherwise. The JSON parser and writer, the CSV parser and the table renderer are all in `data.rs`, with no libraries.
+Every stage of a pipeline is its own process, so tables can't just be handed from one command to the next in memory. Before forking, the shell looks at the whole pipeline and decides which stages run as data commands. Each child is told whether the **next** stage is one. A data command whose output feeds another data command writes a small marker (an ASCII record separator plus `OXSH-DATA`) followed by JSON, where file sizes, dates and durations are kept as tagged values so they survive the trip. The receiving command sees the marker and parses the data back. Anything without the marker is treated as text, and empty text is an empty list (so `grep x file | length` is 0 when nothing matched). The `history` builtin takes part as a data source too. A data command whose output goes anywhere else renders a table for a terminal, or plain text otherwise. The JSON parser and writer, the CSV parser and the table renderer are all in `data.rs`, with no libraries.
 
 ### Why no dependencies?
 
@@ -1171,7 +1213,7 @@ cargo run -- -c 'echo hi'   # run a command with it
 ```
 
 **Tests:**
-- **Unit tests** live next to the code: the parser (structure and syntax errors), glob matching, arithmetic precedence and errors, expansion rules (including a real forked `$(…)`), signal names, edit distance, history encoding, highlighting (the colored output must strip back to exactly the input), completion, echo escapes, "did you mean" matching, and the help pages (every builtin, data command and keyword has one, every example parses, the welcome shows only once).
+- **Unit tests** live next to the code: the parser (structure and syntax errors), glob matching, arithmetic precedence and errors, expansion rules (including a real forked `$(…)`), signal names, edit distance, history encoding (old and new lines), highlighting (the colored output must strip back to exactly the input), completion (including the columns oxsh works out for a pipeline), echo escapes, "did you mean" matching, and the help pages (every builtin, data command and keyword has one, every example parses, the welcome shows only once).
 - **End-to-end tests** in `tests/scripts.rs` run the compiled `oxsh` binary with `-c` and check stdout, stderr and exit status. They cover quoting, variables, pipelines, `SIGPIPE`, every control structure, functions, recursion, here-documents, redirection order, globbing in a temp directory, background jobs, data commands, `help` and `--help`, and error messages (including their "did you mean" hints).
 - **Interactive behavior** (line editor, job control, Ctrl+Z/fg) was checked by driving oxsh in a pseudo-terminal and rendering the screen with a terminal emulator library. That harness isn't in the repo yet.
 
@@ -1191,7 +1233,7 @@ Roughly in order:
 - [ ] The rest of POSIX parameter expansion (`${x#pat}`, `${x%pat}`, `${x:=y}`, `${x:?}`, `${x:+y}`), plus `${x/a/b}`
 - [ ] `trap`, `printf` builtin, `test`/`[` builtin (faster, and works without coreutils)
 - [ ] Brace expansion `{a,b,c}` and `{1..10}`
-- [ ] Smarter completion: options parsed from `--help`, git subcommands and branches, `cd` offering only directories
+- [ ] Smarter completion: options parsed from `--help`, git subcommands and branches
 - [ ] Themes: configurable colors for highlighting and the prompt
 - [ ] Unicode width support in the line editor (CJK and emoji)
 - [ ] Login shell: read `/etc/profile` and `~/.profile`

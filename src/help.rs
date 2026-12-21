@@ -70,7 +70,7 @@ pub const ENTRIES: &[Entry] = &[
         "cd",
         "change the current folder",
         "cd [folder]",
-        "Moves you to another folder. With no folder it goes to your home, and cd - goes back to the folder you were in before (and prints it). It updates PWD and OLDPWD.",
+        "Moves you to another folder. With no folder it goes to your home, and cd - goes back to the folder you were in before (and prints it). It updates PWD and OLDPWD. Tab after cd only offers folders.",
         &[
             ("cd ~/projects", "go to the projects folder in your home"),
             ("cd ..", "go up one folder"),
@@ -239,7 +239,7 @@ pub const ENTRIES: &[Entry] = &[
         "sort-by",
         "sort rows by a column",
         "sort-by [column] [-r]",
-        "Sorts the rows by one column. Numbers, sizes, dates and durations sort as numbers, text alphabetically (ignoring case), and empty values go last (first with -r). -r reverses, so the biggest or newest comes first. With no column it sorts the values of a plain list, such as lines of text.",
+        "Sorts the rows by one column. Numbers, sizes, dates and durations sort as numbers, text alphabetically (ignoring case), and empty values go last (also with -r). -r reverses, so the biggest or newest comes first. With no column it sorts the values of a plain list, such as lines of text.",
         &[
             ("ls | sort-by size -r", "the biggest files first"),
             ("ls | sort-by modified", "the oldest files first"),
@@ -307,7 +307,7 @@ pub const ENTRIES: &[Entry] = &[
         "length",
         "count the rows",
         "length",
-        "Counts the rows of a table, the items of a list, the fields of a record or the lines of text.",
+        "Counts the rows of a table, the items of a list, the fields of a record or the lines of text. Empty text has 0 lines.",
         &[
             ("ls | length", "how many files are here"),
             ("ls | where size > 1mb | length", "how many are bigger than 1 MB"),
@@ -374,7 +374,7 @@ pub const ENTRIES: &[Entry] = &[
         "math",
         "sum, average, smallest or biggest",
         "math sum|avg|min|max",
-        "Works on a list of numbers, sizes or durations. Use get to pick a column first. Lines of text that are numbers work too.",
+        "Works on a list of numbers, sizes or durations. Use get to pick a column first. Lines of text that are numbers work too. Empty values are skipped, and the sum of nothing is 0.",
         &[
             ("ls | get size | math sum", "how much space these files take"),
             ("ps | get mem | math max", "the most memory one process uses"),
@@ -563,15 +563,17 @@ pub const ENTRIES: &[Entry] = &[
     ),
     e(
         "history",
-        "show the command history",
+        "the commands you ran, as a table",
         "history [-c]",
-        "Lists the commands you ran, oldest first, with numbers. -c clears the history, also on disk. Commands that start with a space aren't saved. Press Ctrl+R to search it (see help keys).",
+        "Shows the commands you ran, oldest first, as a table with command, when (the time it started), duration and status (0 means it worked). Commands saved by oxsh before 0.5.0 have only the command, and the one running right now has no duration or status yet.\n\nOn the screen or piped into a data command, history is a table. Piped into a normal program (history | grep git) or sent to a file, it is the numbered text, one command per line. -c clears the history, also on disk. Commands that start with a space aren't saved. Press Ctrl+R to search it (see help keys).",
         &[
-            ("history", "everything you ran"),
-            ("history | grep git", "only the git commands"),
+            ("history | where command =~ git", "only the git commands"),
+            ("history | where status > 0 | last 5", "the last 5 commands that failed"),
+            ("history | where when < 1day | count-by status", "how today's commands went"),
+            ("history | sort-by duration -r | first 5", "the 5 slowest commands"),
             ("history -c", "forget it all"),
         ],
-        &["help keys"],
+        &["where", "count-by", "help keys"],
     ),
     e(
         "exit",
@@ -824,7 +826,8 @@ Editing:
   Ctrl+Y                       paste the text you deleted last
   Ctrl+T                       swap the two characters before the cursor
   Ctrl+L                       clear the screen
-  Tab                          complete commands, file names and $variables
+  Tab                          complete commands, file names and $variables;
+                               after where, select or sort-by: column names
 
 Suggestions (the grey text after the cursor):
   → End Ctrl+F Ctrl+E          accept the whole suggestion
@@ -840,7 +843,7 @@ History:
         "tables",
         "tables in one minute",
         "\
-Some commands give tables instead of text: ls, ps, du, sys and open file.csv.
+Some commands give tables instead of text: ls, ps, du, sys, history and open file.csv.
 Pipe them into data commands to filter and shape them, with plain words:
   ls | where size > 1mb                    # keep the rows that match
   ls | where modified < 1day               # dates compare as ages: 2hr, 3day, 1wk
@@ -851,10 +854,11 @@ Pipe them into data commands to filter and shape them, with plain words:
   ls | where name ends-with .bak | each rm {name}    # {name}: that row's name
   ls | get size | math sum                 # add up a column
   ps | count-by user                       # how many rows have each value
+  history | where command =~ git           # the commands you ran are a table too
 On screen you see a table; piped into grep or a file you get plain text.
 Text from other programs becomes a table with detect columns, from csv or from json,
 and for plain lines use it as the column: cat log | where it =~ error.
-Use columns to see the column names, and help <command> for more examples.",
+Use columns to see the column names (or press Tab after where), and help <command> for more examples.",
     ),
     (
         "config",
