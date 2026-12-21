@@ -1,7 +1,7 @@
 # Example oxsh config. Copy it to ~/.config/oxsh/config.oxsh
 # It runs at the start of every interactive session.
 
-export EDITOR=nvim
+export EDITOR=nvim     # also the editor Alt+E opens the command line in
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 
 alias ll='ls -lah'
@@ -13,8 +13,13 @@ mkcd() {
     mkdir -p "$1" && cd "$1"
 }
 
+# Show "took 12s" in the prompt only after commands slower than 10 seconds
+# (the default is 3; 0 turns it off).
+# OXSH_SLOW=10
+
 # A custom prompt: whatever this function prints becomes the prompt.
 # Remove it to get the built-in one (user@host ~/dir (branch) ❯).
+# $OXSH_DURATION is how many seconds the last command took.
 # oxsh_prompt() {
 #     if [ $? -eq 0 ]; then color=32; else color=31; fi
 #     printf '\033[36m%s\033[0m \033[%sm>\033[0m ' "${PWD##*/}" "$color"

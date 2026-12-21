@@ -816,7 +816,7 @@ Editing:
   Ctrl+D                       exit on an empty line, else delete under the cursor
   ← → / Ctrl+B Ctrl+F          move left and right
   Home End / Ctrl+A Ctrl+E     start and end of the line
-  Alt+B Alt+F / Ctrl+← Ctrl+→  back and forward one word
+  Alt+B Alt+F / Ctrl+← Ctrl+→  back and forward one word (Alt+← Alt+→ too)
   Backspace / Ctrl+H           delete the character before the cursor
   Delete                       delete the character under the cursor
   Ctrl+W                       delete the word before the cursor
@@ -826,8 +826,19 @@ Editing:
   Ctrl+Y                       paste the text you deleted last
   Ctrl+T                       swap the two characters before the cursor
   Ctrl+L                       clear the screen
+  Ctrl+Z / Ctrl+_              undo the last change (typed letters go together)
   Tab                          complete commands, file names and $variables;
                                after where, select or sort-by: column names
+
+More:
+  Alt+S                        add sudo to the start of the line, or take it away;
+                               on an empty line: the previous command with sudo
+  Alt+.                        insert the last word of the previous command; press
+                               again for the one before
+  Alt+E / Ctrl+X Ctrl+E        edit the line in $VISUAL or $EDITOR (else nano or
+                               vi); save and quit to get it back, then press Enter
+  paste                        pasted text goes in as it is, newlines too: a pasted
+                               script runs only when you press Enter
 
 Suggestions (the grey text after the cursor):
   → End Ctrl+F Ctrl+E          accept the whole suggestion
@@ -873,6 +884,7 @@ Things to put in it:
   alias ll='ls -lah'                       # a short name for a command
   mkcd() { mkdir -p $1 && cd $1; }         # a function: mkcd new-folder
   oxsh_prompt() { printf '%s > ' $PWD; }   # your own prompt (its output is the prompt)
+  OXSH_SLOW=10                             # show \"took 12s\" only after 10 seconds (0: never)
 
 After editing it, run source on it (or open a new terminal) to use the changes.
 There's a commented example in examples/config.oxsh in the oxsh source.",

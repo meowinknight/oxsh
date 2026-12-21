@@ -672,3 +672,124 @@ fn empty_text_input() {
     let o = run("length");
     assert!(o.stderr.contains("no input"), "{}", o.stderr);
 }
+
+/// Runs `oxsh -i` in `dir` with `keys` as the typed input (stdin is a pipe, so the
+/// terminal setup is skipped but the line editor still decodes every key). Returns
+/// stdout with the prompts and escape sequences taken out: just the commands' output.
+fn interactive(dir: &std::path::Path, keys: &str, env: &[(&str, &str)]) -> String {
+    // a fresh history every time, and no welcome message
+    let _ = std::fs::remove_file(dir.join("history"));
+    std::fs::write(dir.join("welcomed"), "").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxsh"))
+        .arg("-i")
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("OXSH_HISTFILE", dir.join("history"))
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("VISUAL")
+        .env_remove("EDITOR")
+        .envs(env.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run oxsh");
+    child.stdin.take().unwrap().write_all(keys.as_bytes()).unwrap();
+    let o = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&o.stdout);
+    // drop escape sequences, then every line that holds the prompt or the ⏎ marker
+    let mut plain = String::new();
+    let mut esc = false;
+    for c in text.chars() {
+        if esc {
+            esc = !c.is_ascii_alphabetic();
+        } else if c == '\x1b' {
+            esc = true;
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+        .split(['\r', '\n'])
+        .filter(|l| !l.trim().is_empty() && !l.contains('❯') && !l.contains('⏎'))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+#[test]
+fn keys_in_the_line_editor() {
+    let d = tempdir("keys");
+    // sudo is a function here, so nothing really runs as root
+    let run = |keys: &str| interactive(&d, &format!("sudo() {{ echo \"SUDO $*\"; }}\r{keys}"), &[]);
+    // Alt+S adds sudo, and on an empty line uses the previous command
+    assert_eq!(run("echo hi\x1bs\r"), "SUDO echo hi\n");
+    assert_eq!(run("echo hi\r\x1bs\r"), "hi\nSUDO echo hi\n");
+    // pressed twice it takes sudo away again
+    assert_eq!(run("echo hi\x1bs\x1bs\r"), "hi\n");
+    // Alt+. inserts the last argument; again, the one before
+    assert_eq!(run("echo a b\recho c\recho \x1b.\r"), "a b\nc\nc\n");
+    assert_eq!(run("echo a b\recho c\recho \x1b.\x1b.\r"), "a b\nc\nb\n");
+    // Ctrl+Z and Ctrl+_ undo; typed letters are undone together
+    assert_eq!(run("echo one\x17\x1a\r"), "one\n");
+    assert_eq!(run("echo one two\x1f\recho x\r"), "x\n");
+    // Alt+← and Alt+→ move by words
+    assert_eq!(run("echo abc def\x1b[1;3D\x1b[1;3DX\x1b[1;3CY\r"), "XabcY def\n");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn bracketed_paste_waits_for_enter() {
+    let d = tempdir("paste");
+    // a pasted script with a newline and a tab runs only on Enter, as a whole
+    let out = interactive(&d, "\x1b[200~echo p1\r\necho\tp2\x1b[201~\r", &[]);
+    assert_eq!(out, "p1\np2\n");
+    // a tab in a paste is inserted, not completed
+    let out = interactive(&d, "\x1b[200~printf '[%s]\\n' 'a\tb'\x1b[201~\r", &[]);
+    assert_eq!(out, "[a\tb]\n");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn editing_the_line_in_an_editor() {
+    let d = tempdir("editor");
+    let editor = d.join("ed.sh");
+    std::fs::write(&editor, "#!/bin/sh\nsed 's/one/two/' \"$1\" > \"$1.new\" && mv \"$1.new\" \"$1\"\n").unwrap();
+    std::process::Command::new("chmod").arg("+x").arg(&editor).status().unwrap();
+    let ed = editor.to_string_lossy().into_owned();
+    // Alt+E and Ctrl+X Ctrl+E: the edited line comes back, and runs on Enter
+    assert_eq!(interactive(&d, "echo one\x1be\r", &[("EDITOR", &ed)]), "two\n");
+    assert_eq!(interactive(&d, "echo one\x18\x05 more\r", &[("VISUAL", &ed)]), "two more\n");
+    // a missing editor is an error, and the line stays
+    let out = interactive(&d, "echo one\x1be\r", &[("EDITOR", "/nonexistent/zz-editor")]);
+    let msg = "oxsh: the editor '/nonexistent/zz-editor' (from $EDITOR) wasn't found: set EDITOR to an editor you have";
+    assert_eq!(out, format!("{msg}\none\n"));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn duration_of_the_last_command() {
+    let d = tempdir("duration");
+    let out = interactive(&d, "echo [$OXSH_DURATION]\rtrue\recho [$OXSH_DURATION]\r", &[]);
+    assert_eq!(out, "[]\n[0]\n");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn help_keys_lists_the_new_keys() {
+    let o = run("help keys").stdout;
+    for key in ["Alt+S", "Alt+E", "Ctrl+X Ctrl+E", "Alt+.", "Ctrl+Z", "Ctrl+_", "Alt+← Alt+→", "paste"] {
+        assert!(o.contains(key), "help keys has no {key}");
+    }
+}
+
+#[test]
+fn input_ending_mid_line_exits() {
+    // the input ends while a line is half typed: oxsh exits instead of waiting forever,
+    // and the unfinished line is not run
+    let d = tempdir("eof");
+    assert_eq!(interactive(&d, "echo hi\recho partial", &[]), "hi\n");
+    // also inside Ctrl+R search
+    let out = interactive(&d, "echo hi\r\x12ec", &[]);
+    assert_eq!(out.lines().filter(|l| *l == "hi").count(), 1, "{out}");
+    std::fs::remove_dir_all(&d).unwrap();
+}

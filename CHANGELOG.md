@@ -2,6 +2,20 @@
 
 oxsh follows [semantic versioning](https://semver.org/): while it's 0.x, a new minor version (0.3.0) adds features and a patch version (0.3.1) fixes bugs.
 
+## v0.6.0: prompt and keys
+
+- **Slow commands show their time:** after a command that took 3 seconds or more, the prompt says `took 4s` (or `took 2m 5s`) in yellow before the arrow. Set `OXSH_SLOW=10` to change the limit, or `OXSH_SLOW=0` to turn it off. Your own `oxsh_prompt` can use `$OXSH_DURATION`, the seconds the last command took.
+- **Files and folders that exist are underlined** as you type them, like in fish: `cat notes.txt`, `cd ~/src`.
+- **Safe paste:** pasted text goes into the line as it is, newlines and tabs too, so a pasted script runs only when you press Enter (bracketed paste).
+- **Alt+S** puts `sudo ` in front of the line, or takes it away. On an empty line it gives you the previous command with `sudo`.
+- **Alt+E** (or **Ctrl+X Ctrl+E**) opens the line in `$VISUAL` or `$EDITOR` (else `nano` or `vi`); what you save comes back as the line, ready to run.
+- **Alt+.** inserts the last word of the previous command; press it again for the one before.
+- **Undo** with **Ctrl+Z** or **Ctrl+_**. Letters typed in a row are undone together.
+- **Alt+←** and **Alt+→** move by words, also on terminals that send them as Esc plus an arrow.
+- `help keys` and the README list every new key.
+- Fixed: in a multi-line command, a `#` comment no longer greys out the lines after it.
+- Fixed: when the input ends in the middle of a line (`printf 'echo hi' | oxsh -i`, or a closed terminal), oxsh exits instead of waiting forever at full CPU. The unfinished line is not run.
+
 ## v0.5.0: history as data, smarter completion
 
 - **History remembers more:** when each command started, how long it took and its exit status. A command is saved when it starts and again when it finishes, so one that never finishes (`exec vim`, a closed terminal) is still kept. Old history files keep working: their entries are kept exactly as they are and just have no time.

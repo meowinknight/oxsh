@@ -4,7 +4,7 @@
 
 oxsh is an interactive shell written in Rust. It brings together the two things modern shells do best:
 
-- **Usability, like [fish](https://fishshell.com/).** It's nice to use from the first minute with no setup: syntax highlighting as you type, grey autosuggestions from your history, Tab completion, a git-aware prompt, readable errors and "did you mean" hints.
+- **Usability, like [fish](https://fishshell.com/).** It's nice to use from the first minute with no setup: syntax highlighting as you type, grey autosuggestions from your history, Tab completion, a git-aware prompt that tells you when a command was slow, safe multi-line paste, readable errors and "did you mean" hints.
 - **Data, like [nushell](https://www.nushell.sh/).** `ls`, `ps`, `du`, `sys`, `history` and `open file.json` give you real tables that you filter and sort with plain words: `ls | where size > 10mb | sort-by modified`. File sizes are sizes, dates are dates and durations are durations, and the output is drawn as clean tables.
 - **Without nushell's learning curve.** There are no closures, type annotations or new language to learn. Commands you already know (`cd`, `grep`, `git`, `$(…)`, `&&`, `for … do … done`) work the way you expect, and normal programs still get normal text, so `ls | grep` and copy-pasted commands from the internet just work.
 - **No dependencies at all.** The line editor, glob matcher, arithmetic evaluator, job control and every system call binding are written from scratch on top of Rust's standard library. `Cargo.toml` has an empty `[dependencies]` section.
@@ -37,7 +37,7 @@ oxsh: job 1 'sleep 100' has stopped (fg to resume)
 meow@arch ~/oxsh (main) [148] ❯ fg
 ```
 
-> **Status: early (0.5).** oxsh is young. It's fine for everyday interactive use, the table commands and small scripts. For important scripts, keep using `#!/bin/bash` for now (see [Differences from POSIX sh and bash](#differences-from-posix-sh-and-bash)).
+> **Status: early (0.6).** oxsh is young. It's fine for everyday interactive use, the table commands and small scripts. For important scripts, keep using `#!/bin/bash` for now (see [Differences from POSIX sh and bash](#differences-from-posix-sh-and-bash)).
 
 ---
 
@@ -214,7 +214,7 @@ A script's exit status is the status of its last command, or the argument to `ex
 The default prompt shows:
 
 ```text
-user@host ~/path/to/dir (branch) [1] ❯
+user@host ~/path/to/dir (branch) [1] took 4s ❯
 ```
 
 | Part | Meaning |
@@ -223,6 +223,7 @@ user@host ~/path/to/dir (branch) [1] ❯
 | `~/path/to/dir` | cyan; your home directory is shown as `~` |
 | `(branch)` | magenta; the current git branch, or a short commit hash when HEAD is detached. It's found by reading `.git/HEAD` directly, so it costs nothing and never starts `git`. Works in worktrees and submodules too. |
 | `[1]` | red; the exit status of the last command, shown only when it's not 0 |
+| `took 4s` | yellow; how long the last command took, shown only when it took 3 seconds or more (`took 2m 5s`, `took 1h 3m`). Set `OXSH_SLOW=10` in your config to show it only after 10 seconds, or `OXSH_SLOW=0` to never show it. |
 | `❯` | green after success, red after failure; becomes `#` when you're root |
 
 To use your own prompt, define a function named `oxsh_prompt` in your config. Whatever it prints becomes the prompt, and `$?` inside it is still the last command's status:
@@ -235,6 +236,16 @@ oxsh_prompt() {
 ```
 
 The function runs like a command substitution (in a forked copy of the shell), so it can't change your shell's variables by accident.
+
+`$OXSH_DURATION` holds how many whole seconds the last command took (0 after an empty line or Ctrl+C), so your own prompt can show it too:
+
+```sh
+oxsh_prompt() {
+    took=''
+    if [ "${OXSH_DURATION:-0}" -ge 5 ]; then took=" (${OXSH_DURATION}s)"; fi
+    printf '%s%s $ ' "$PWD" "$took"
+}
+```
 
 **Missing newline marker.** If a command's output doesn't end with a newline (`printf hi`), oxsh prints a reverse-video `⏎` after it and starts the prompt on a fresh line, the same way zsh and fish do. Without this, the prompt would be glued to the end of the output and the line editor would get confused about where it is.
 
@@ -252,6 +263,7 @@ The command line is colored as you type:
 | blue | operators: `\|`, `&&`, `;`, `>`, `2>&1`, … |
 | light grey | options (`-l`, `--all`) |
 | dark grey | comments and autosuggestions |
+| <u>underlined</u> | an argument that is a file or folder that exists: `cat notes.txt`, `cd ~/src`, `ls '../my dir'`. Paths relative to the current folder and `~/` paths count. A name you're still typing is underlined once it's complete. Words with wildcards (`*.txt`) or variables (`$HOME/x`) aren't checked. |
 
 Colors use the 16 standard ANSI colors, so they follow your terminal's color scheme.
 
@@ -353,8 +365,8 @@ Emacs/readline-style bindings, the same as bash, zsh and fish defaults. `help ke
 | **→** / **Ctrl+F** | move right (or accept the suggestion at end of line) |
 | **Home** / **Ctrl+A** | start of line |
 | **End** / **Ctrl+E** | end of line (or accept the suggestion) |
-| **Alt+B** / **Ctrl+←** | back one word |
-| **Alt+F** / **Ctrl+→** | forward one word (or accept one word of the suggestion) |
+| **Alt+B** / **Ctrl+←** / **Alt+←** | back one word |
+| **Alt+F** / **Ctrl+→** / **Alt+→** | forward one word (or accept one word of the suggestion) |
 | **Backspace** / **Ctrl+H** | delete the character before the cursor |
 | **Delete** | delete the character under the cursor |
 | **Ctrl+W** | delete the previous whitespace-separated word |
@@ -365,10 +377,18 @@ Emacs/readline-style bindings, the same as bash, zsh and fish defaults. `help ke
 | **Ctrl+Y** | paste (yank) the last deleted text |
 | **Ctrl+T** | swap the two characters before the cursor |
 | **Ctrl+L** | clear the screen |
+| **Ctrl+Z** / **Ctrl+_** | undo the last change. Letters typed in a row are undone together; up to 100 steps per line |
+| **Alt+S** | add `sudo ` to the start of the line, or take it away if it's already there. On an empty line: the previous command with `sudo ` in front |
+| **Alt+.** | insert the last word of the previous command (`cp notes.txt backup/` gives `backup/`). Press it again to swap in the last word of the command before that, and so on |
+| **Alt+E** / **Ctrl+X Ctrl+E** | open the line in your editor: `$VISUAL`, else `$EDITOR`, else `nano` or `vi`. Save and quit, and what you saved becomes the line, ready to check and run with Enter. Quitting with an error (`:cq` in vim) keeps the line as it was |
 | **Tab** | complete |
 | **↑ ↓ Ctrl+P Ctrl+N Ctrl+R** | history (see above) |
 
-Long lines wrap across several rows and stay editable. A lone **Esc** is told apart from an escape sequence (arrow keys and so on) by waiting 30 ms for more bytes.
+Long lines wrap across several rows and stay editable. A lone **Esc** is told apart from an escape sequence (arrow keys and so on) by waiting 30 ms for more bytes. On a prompt, Ctrl+Z is undo; while a program runs, it still stops the program (see [Job control](#job-control)).
+
+**Pasting is safe.** oxsh turns on your terminal's *bracketed paste* mode while you edit a line (and off before a command runs), so it can tell pasted text from typing. Pasted text goes into the line exactly as it is, at the cursor: tabs are inserted instead of starting completion, and newlines don't run anything. A whole script pasted from a web page lands in the line, shown with a dim `↵` for each line break and a dim `⇥` for each tab, and runs only when you press Enter. Ctrl+Z takes a paste back out in one step.
+
+**Editing in your editor.** Alt+E writes the line to a temporary file (only you can read it, and it's deleted afterwards), runs your editor on it with the terminal back in its normal mode, and puts the result in the line without running it. The editor setting can have options, like `export VISUAL='code --wait'`. Ctrl+C works inside the editor; Ctrl+Z doesn't, because the shell is waiting for the editor to finish.
 
 ### Multi-line commands
 
@@ -381,7 +401,7 @@ If what you typed isn't complete yet, such as an open quote, an `if` without `fi
 … done
 ```
 
-The whole thing is saved as **one** history entry. When you recall it, the line breaks show as a dim `↵`. Ctrl+C on a continuation line throws away the whole command.
+The whole thing is saved as **one** history entry. When you recall it, the line breaks show as a dim `↵`. Ctrl+C on a continuation line throws away the whole command. Pasting several lines at once puts them all in one line to edit (see [pasting](#key-bindings)), and Alt+E opens it in your editor.
 
 ### Getting help
 
@@ -1084,6 +1104,9 @@ Errors in the config file are printed but don't stop the shell from starting. Sc
 | `XDG_CONFIG_HOME` | config location (default `~/.config`) |
 | `XDG_DATA_HOME` | history location (default `~/.local/share`); the one-time welcome's `welcomed` marker lives next to the history |
 | `OXSH_HISTFILE` | overrides the history file path (the `welcomed` marker goes in the same folder) |
+| `OXSH_SLOW` | how many seconds a command must take before the prompt shows `took 4s` (default 3; 0 turns it off) |
+| `OXSH_DURATION` | set by oxsh after every command: how many whole seconds it took, for your own `oxsh_prompt` |
+| `VISUAL`, `EDITOR` | the editor Alt+E opens (`VISUAL` first; when neither is set, `nano` or `vi`) |
 | `SHLVL` | incremented on startup |
 | `OXSH_VERSION` | set by oxsh to its version |
 
@@ -1154,7 +1177,8 @@ src/
 ├── data.rs         tables: values, ls/ps/open, where/sort-by/get/…, JSON and CSV, table drawing
 ├── builtins.rs     cd, export, read, kill, jobs, … (everything in the builtin table)
 ├── help.rs         every help page and topic, the grouped overview, the one-time welcome
-├── editor.rs       the line editor: raw mode, key decoding, redraw, history search, completion menu
+├── editor.rs       the line editor: raw mode, key decoding, bracketed paste, undo, redraw,
+│                   history search, completion menu, Alt+E
 ├── interactive.rs  highlighting, completion (also of column names) and autosuggestion logic; the prompt
 └── history.rs      the history file (with when, duration and status) and the history table
 tests/

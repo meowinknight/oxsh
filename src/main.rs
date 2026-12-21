@@ -192,6 +192,7 @@ fn interactive_loop(sh: &mut Shell) {
             Ok(ReadResult::Line(l)) => l,
             Ok(ReadResult::Interrupted) => {
                 sh.last_status = 130;
+                sh.set_var("OXSH_DURATION", "0");
                 continue;
             }
             Ok(ReadResult::Eof) => {
@@ -234,9 +235,12 @@ fn interactive_loop(sh: &mut Shell) {
                 sh.flow = Flow::None;
             }
         }
+        let seconds = started.elapsed().as_secs() as i64;
         if let Some(index) = recorded {
-            record_end(sh, index, started.elapsed().as_secs() as i64);
+            record_end(sh, index, seconds);
         }
+        // for the prompt: `took 4s` after a slow command, and $OXSH_DURATION in oxsh_prompt
+        sh.set_var("OXSH_DURATION", &seconds.to_string());
     }
 }
 
@@ -283,6 +287,10 @@ fn try_exit(sh: &mut Shell) -> bool {
 
 fn quit(sh: &mut Shell, code: i32) -> ! {
     sh.hangup_jobs();
+    // bracketed paste off, in case the terminal still has it on
+    if sys::isatty(1) {
+        sys::write_fd(1, b"\x1b[?2004l");
+    }
     if let Some(t) = &sh.shell_termios {
         sys::set_termios(0, t);
     }

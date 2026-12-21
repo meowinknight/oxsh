@@ -1,7 +1,7 @@
 //! Interactive features: syntax highlighting, tab completion and autosuggestions
 //! (the [`Helper`] the line editor calls), plus the prompt.
 
-use crate::editor::{Completion, Helper};
+use crate::editor::{Completion, ExternalEditor, Helper};
 use crate::parser::KEYWORDS;
 use crate::shell::{BUILTINS, Shell};
 use std::fs;
@@ -15,6 +15,8 @@ const VAR: &str = "\x1b[36m"; // cyan
 const OP: &str = "\x1b[34m"; // blue
 const COMMENT: &str = "\x1b[90m"; // grey
 const OPTION: &str = "\x1b[37m"; // light grey
+const UNDERLINE: &str = "\x1b[4m"; // an argument that is an existing file or folder
+const TOOK: &str = "\x1b[33m"; // yellow
 
 /// Characters that need a backslash when inserted by completion.
 const SPECIAL: &str = " \t'\"\\$&;|<>()*?[]#~{}!`";
@@ -278,10 +280,13 @@ impl Helper for Shell {
                 continue;
             }
             if ch == '#' {
+                // a comment runs to the end of its line
+                let end = c[i..].iter().position(|&x| x == '\n').map_or(c.len(), |n| i + n);
                 out.push_str(COMMENT);
-                out.extend(&c[i..]);
+                out.extend(&c[i..end]);
                 out.push_str(RESET);
-                break;
+                i = end;
+                continue;
             }
             if "|;&()".contains(ch) || ch == '\n' {
                 let mut op = String::from(ch);
@@ -347,7 +352,8 @@ impl Helper for Shell {
             i = i_end;
             if after_redirect {
                 after_redirect = false;
-                out.push_str(&highlight_word(&word, None));
+                let base = if self.is_existing_path(&word) { Some(UNDERLINE) } else { None };
+                out.push_str(&highlight_word(&word, base));
             } else if cmd_pos {
                 if KEYWORDS.contains(&word.as_str()) {
                     out.push_str(KEYWORD);
@@ -377,8 +383,10 @@ impl Helper for Shell {
                     out.push_str(&highlight_word(&word, Some(color)));
                     cmd_pos = keeps_command_position(&word);
                 }
+            } else if word.starts_with('-') {
+                out.push_str(&highlight_word(&word, Some(OPTION)));
             } else {
-                let base = if word.starts_with('-') { Some(OPTION) } else { None };
+                let base = if self.is_existing_path(&word) { Some(UNDERLINE) } else { None };
                 out.push_str(&highlight_word(&word, base));
             }
         }
@@ -492,9 +500,55 @@ impl Helper for Shell {
     fn history(&self) -> Vec<&str> {
         self.history.iter().map(|e| e.command.as_str()).collect()
     }
+
+    fn external_editor(&self) -> Result<ExternalEditor, String> {
+        let words = match editor_words(self.peek_var("VISUAL"), self.peek_var("EDITOR")) {
+            Some(w) => w,
+            None => match ["nano", "vi"].into_iter().find(|n| self.find_command(n).is_some()) {
+                Some(n) => vec![n.to_string()],
+                None => {
+                    return Err("no editor found: set one in your config, like: export EDITOR=nano".into());
+                }
+            },
+        };
+        let name = self.expand_tilde_simple(&words[0]);
+        let Some(program) = self.find_command(&name) else {
+            let var = if self.peek_var("VISUAL").is_some_and(|v| !v.trim().is_empty()) { "VISUAL" } else { "EDITOR" };
+            return Err(format!("the editor '{name}' (from ${var}) wasn't found: set {var} to an editor you have"));
+        };
+        let env = self
+            .env_for_child(&[])
+            .into_iter()
+            .filter_map(|kv| kv.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+            .collect();
+        Ok(ExternalEditor { program, args: words[1..].to_vec(), env })
+    }
+}
+
+/// The editor command for Alt+E split into words: $VISUAL, else $EDITOR (empty ones
+/// are skipped). The first word is the program, the rest are its options.
+fn editor_words(visual: Option<&str>, editor: Option<&str>) -> Option<Vec<String>> {
+    [visual, editor]
+        .into_iter()
+        .flatten()
+        .map(|v| v.split_whitespace().map(str::to_string).collect::<Vec<_>>())
+        .find(|w| !w.is_empty())
 }
 
 impl Shell {
+    /// Is the argument an existing file or folder (to underline it)? `~/` and paths
+    /// relative to the current folder count. Words with globs or `$` are skipped, and
+    /// so are very long ones, so this costs at most one stat per word.
+    fn is_existing_path(&self, word: &str) -> bool {
+        if word.is_empty() || word.len() > 4096 || word.contains(['*', '?', '[', '$', '`']) {
+            return false;
+        }
+        let plain = unescape_word(word);
+        // `'~/x'` in quotes is a folder named ~, like the shell sees it
+        let path = if word.starts_with('~') { self.expand_tilde_simple(&plain) } else { plain };
+        !path.is_empty() && fs::metadata(path).is_ok()
+    }
+
     fn has_command_prefix(&self, prefix: &str) -> bool {
         if prefix.is_empty() || prefix.contains('/') {
             return true;
@@ -527,10 +581,29 @@ impl Shell {
         let branch = git_branch(&cwd).map(|b| format!(" \x1b[35m({b})\x1b[0m")).unwrap_or_default();
         let status =
             if self.last_status != 0 { format!(" \x1b[31m[{}]\x1b[0m", self.last_status) } else { String::new() };
+        let took = slow_note(self.peek_var("OXSH_DURATION"), self.peek_var("OXSH_SLOW"))
+            .map(|t| format!(" {TOOK}{t}{RESET}"))
+            .unwrap_or_default();
         let arrow_color = if self.last_status == 0 { "\x1b[32m" } else { "\x1b[31m" };
         let arrow = if crate::sys::euid() == 0 { "#" } else { "❯" };
-        format!("\x1b[32m{user}@{host}\x1b[0m \x1b[36m{dir}\x1b[0m{branch}{status} {arrow_color}{arrow}\x1b[0m ")
+        format!("\x1b[32m{user}@{host}\x1b[0m \x1b[36m{dir}\x1b[0m{branch}{status}{took} {arrow_color}{arrow}\x1b[0m ")
     }
+}
+
+/// `took 4s` for the prompt, when the last command (`OXSH_DURATION` seconds) took at
+/// least `OXSH_SLOW` seconds (3 when unset or not a number; 0 turns this off).
+fn slow_note(duration: Option<&str>, slow: Option<&str>) -> Option<String> {
+    let secs: u64 = duration?.trim().parse().ok()?;
+    let limit = slow.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(3);
+    (limit > 0 && secs >= limit).then(|| format!("took {}", format_duration(secs)))
+}
+
+/// A duration in words: `4s`, `2m 5s`, `1h 3m`.
+fn format_duration(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    let parts = if h > 0 { [(h, "h"), (m, "m")] } else { [(m, "m"), (s, "s")] };
+    let shown: Vec<String> = parts.iter().filter(|p| p.0 > 0).map(|(n, unit)| format!("{n}{unit}")).collect();
+    if shown.is_empty() { "0s".into() } else { shown.join(" ") }
 }
 
 /// Colors the quoted strings and `$variables` inside a word, on top of `base`.
@@ -800,6 +873,76 @@ mod tests {
         assert_eq!(complete_end(&sh, &format!("cd {base}")), [format!("{base}a/")]);
         assert_eq!(complete_end(&sh, &format!("ls {base}")).len(), 2);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn slow_commands_show_in_the_prompt() {
+        assert_eq!(slow_note(Some("4"), None).as_deref(), Some("took 4s"));
+        assert_eq!(slow_note(Some("2"), None), None);
+        assert_eq!(slow_note(Some("3"), Some("")).as_deref(), Some("took 3s"));
+        assert_eq!(slow_note(Some("125"), Some("10")).as_deref(), Some("took 2m 5s"));
+        assert_eq!(slow_note(Some("5"), Some("10")), None);
+        assert_eq!(slow_note(Some("500"), Some("0")), None);
+        assert_eq!(slow_note(None, None), None);
+        assert_eq!(format_duration(120), "2m");
+        assert_eq!(format_duration(3725), "1h 2m");
+        assert_eq!(format_duration(0), "0s");
+        // the default prompt has it before the arrow
+        let mut sh = Shell::new("oxsh".into(), vec![]);
+        sh.set_var("OXSH_DURATION", "4");
+        assert!(sh.prompt().contains(&format!("{TOOK}took 4s{RESET} ")));
+        sh.set_var("OXSH_DURATION", "1");
+        assert!(!sh.prompt().contains("took"));
+    }
+
+    #[test]
+    fn picks_an_editor() {
+        let w = |v: Option<&str>, e: Option<&str>| editor_words(v, e);
+        assert_eq!(w(Some("code -w"), Some("vim")), Some(vec!["code".into(), "-w".into()]));
+        assert_eq!(w(Some(" "), Some("vim")), Some(vec!["vim".into()]));
+        assert_eq!(w(None, None), None);
+        let mut sh = Shell::new("oxsh".into(), vec![]);
+        sh.set_var("VISUAL", "");
+        sh.set_var("EDITOR", "/nonexistent/editor-zz -x");
+        let err = sh.external_editor().err().unwrap();
+        assert!(err.contains("'/nonexistent/editor-zz' (from $EDITOR) wasn't found"), "{err}");
+        sh.set_var("EDITOR", "sh -e");
+        let ed = sh.external_editor().ok().unwrap();
+        assert!(ed.program.ends_with("/sh"));
+        assert_eq!(ed.args, ["-e"]);
+    }
+
+    #[test]
+    fn existing_paths_are_underlined() {
+        let d = std::env::temp_dir().join(format!("oxsh-underline-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("sub dir")).unwrap();
+        std::fs::write(d.join("file.txt"), "").unwrap();
+        let mut sh = Shell::new("oxsh".into(), vec![]);
+        sh.set_var("HOME", &d.to_string_lossy());
+        let under = |line: &str| sh.highlight(line).contains(UNDERLINE);
+        let dir = d.display();
+        assert!(under(&format!("cat {dir}/file.txt")));
+        assert!(under("cat ~/file.txt"));
+        assert!(under("ls ~/sub\\ dir"));
+        assert!(!under("ls '~/sub dir'"));
+        assert!(under(&format!("ls \"{dir}/sub dir\"")));
+        assert!(under(&format!("echo hi > {dir}/file.txt")));
+        // not: missing files, a prefix still being typed, globs, variables, options
+        assert!(!under(&format!("cat {dir}/nope.txt")));
+        assert!(!under(&format!("cat {dir}/fil")));
+        assert!(!under(&format!("cat {dir}/*.txt")));
+        assert!(!under("cat $HOME/file.txt"));
+        assert!(!under("ls -l"));
+        // the command itself isn't underlined
+        assert!(!under(&format!("{dir}/file.txt")));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn comments_end_at_the_end_of_their_line() {
+        let sh = Shell::new("oxsh".into(), vec![]);
+        let h = sh.highlight("# note\necho hi");
+        assert!(h.ends_with(&format!("{CMD_OK}echo{RESET} hi{RESET}")), "{h:?}");
     }
 
     #[test]
