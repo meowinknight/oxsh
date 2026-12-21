@@ -108,6 +108,7 @@ impl Shell {
     /// Forks one process per stage, wires up the pipes, and waits (unless background).
     fn launch(&mut self, stages: Vec<Stage>, background: bool, text: &str) -> i32 {
         let n = stages.len();
+        let data_plan = self.plan_data_stages(&stages);
         let mut pgid: Pid = 0;
         let mut pids = Vec::new();
         let mut prev_read: Option<i32> = None;
@@ -137,6 +138,9 @@ impl Shell {
                     if let Some(r) = next_read {
                         sys::close(r);
                     }
+                    self.data_stage = data_plan[k];
+                    self.pipe_input = k > 0;
+                    self.data_out = data_plan.get(k + 1).copied().flatten() == Some(true);
                     let status = match stage {
                         Stage::Cmd(cmd) => self.run_command_in_child(cmd),
                         Stage::Exec { argv, env, redirs } => self.exec_external(&argv, &env, redirs),
@@ -460,16 +464,29 @@ impl Shell {
         }
 
         let name = argv[0].clone();
+        let stage_decision = self.data_stage.take();
 
-        // `exec` with no command: the redirections apply to the shell itself
-        if name == "exec" {
+        // `^ls`: the program named ls, never a function, builtin or data command
+        if let Some(real) = name.strip_prefix('^').filter(|r| !r.is_empty()) {
+            argv[0] = real.to_string();
+        } else if name == "exec" {
+            // `exec` with no command: the redirections apply to the shell itself
             return self.builtin_exec(&argv[1..], &env, &s.redirs);
-        }
-
-        if let Some(body) = self.functions.get(&name).cloned() {
+        } else if let Some(body) = self.functions.get(&name).cloned() {
             return self.with_redirs(&s.redirs, in_child, |sh| sh.call_function(&body, &argv, &env));
-        }
-        if name == "command" && argv.len() > 1 && !argv[1].starts_with('-') {
+        } else if crate::data::is_data_command(&name)
+            && stage_decision.unwrap_or_else(|| {
+                let ctx = crate::data::DataCtx {
+                    prev_data: false,
+                    next_is_data_name: false,
+                    tty_out: sys::isatty(1) && !redirects_stdout(&s.redirs),
+                };
+                self.wants_data(&argv, &ctx)
+            })
+        {
+            let has_input = self.pipe_input || s.redirs.iter().any(|r| r.fd == 0);
+            return self.with_redirs(&s.redirs, in_child, |sh| crate::data::run(sh, &argv, has_input));
+        } else if name == "command" && argv.len() > 1 && !argv[1].starts_with('-') {
             argv.remove(0);
         } else if is_builtin(&name) {
             return self.with_redirs(&s.redirs, in_child, |sh| {
@@ -704,6 +721,56 @@ impl Shell {
             }
         }
     }
+}
+
+impl Shell {
+    /// Decides, for each stage of a pipeline, whether it runs as a data command.
+    /// `None` means "not a plain command; decide later in the child".
+    fn plan_data_stages(&self, stages: &[Stage]) -> Vec<Option<bool>> {
+        let words: Vec<Option<(Vec<String>, bool)>> = stages
+            .iter()
+            .map(|st| match st {
+                Stage::Cmd(Command { kind: CmdKind::Simple(s), redirs }) => {
+                    let ws: Vec<String> = s.words.iter().map(|w| literal_text(w).unwrap_or_default()).collect();
+                    let first_literal = s.words.first().is_some_and(|w| literal_text(w).is_some());
+                    (first_literal && !self.aliases.contains_key(&ws[0]))
+                        .then(|| (ws, redirects_stdout(&s.redirs) || redirects_stdout(redirs)))
+                }
+                _ => None,
+            })
+            .collect();
+        let n = stages.len();
+        let mut plan: Vec<Option<bool>> = vec![None; n];
+        for k in 0..n {
+            let Some((argv, redirected)) = &words[k] else { continue };
+            let next_is_data_name =
+                words.get(k + 1).and_then(|w| w.as_ref()).is_some_and(|(w, _)| crate::data::is_data_command(&w[0]));
+            let ctx = crate::data::DataCtx {
+                prev_data: k > 0 && plan[k - 1] == Some(true),
+                next_is_data_name,
+                tty_out: k + 1 == n && !redirected && sys::isatty(1),
+            };
+            plan[k] = Some(self.wants_data(argv, &ctx));
+        }
+        plan
+    }
+}
+
+/// The text of a word made only of literal and quoted parts.
+fn literal_text(w: &Word) -> Option<String> {
+    let mut s = String::new();
+    for seg in w {
+        match seg {
+            Seg::Lit(t) | Seg::Quoted(t) => s.push_str(t),
+            _ => return None,
+        }
+    }
+    Some(s)
+}
+
+/// Does this list of redirections send stdout somewhere else?
+fn redirects_stdout(redirs: &[Redir]) -> bool {
+    redirs.iter().any(|r| r.fd == 1 && !matches!(r.op, RedirOp::Read | RedirOp::HereDoc))
 }
 
 /// A short description of a pipeline for job messages.

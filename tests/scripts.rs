@@ -272,3 +272,55 @@ fn killing_jobs_in_scripts() {
     let o = run("echo $((2 ** 63))");
     assert!(o.stderr.contains("too large"), "{}", o.stderr);
 }
+
+#[test]
+fn data_tables() {
+    let d = tempdir("data");
+    std::fs::write(d.join("big.bin"), vec![0u8; 5000]).unwrap();
+    std::fs::write(d.join("small.txt"), "hi").unwrap();
+    std::fs::create_dir(d.join("sub")).unwrap();
+    std::fs::write(d.join("people.csv"), "name,age,city\nann,31,Oslo\nbob,45,\"Paris, France\"\ncat,27,Oslo\n")
+        .unwrap();
+    let ox = |s: &str| oxsh_in(&d, s, "");
+    // a data source piped into data commands, printed as text (stdout isn't a terminal)
+    assert_eq!(ox("ls | where size > 1kb | get name").stdout, "big.bin\n");
+    assert_eq!(ox("ls | where type == dir | get name").stdout, "sub\n");
+    assert_eq!(ox("ls | sort-by size -r | first 2 | get name").stdout, "big.bin\npeople.csv\n");
+    assert_eq!(ox("ls | where name =~ .txt | length").stdout, "1\n");
+    assert_eq!(ox("ls | where modified < 1hr | length").stdout, "4\n");
+    // ls straight into a normal program is the normal ls
+    assert_eq!(ox("ls | grep -c .").stdout, "4\n");
+    assert_eq!(ox("^ls sub | wc -l").stdout, "0\n");
+    // open, select, sort, to
+    assert_eq!(ox("open people.csv | where city == Oslo | get name").stdout, "ann\ncat\n");
+    assert_eq!(ox("open people.csv | sort-by age | get 0.name").stdout, "cat\n");
+    assert_eq!(ox("open people.csv | get age | math sum").stdout, "103\n");
+    assert_eq!(
+        ox("open people.csv | select name city | last | to json -r").stdout,
+        "{\"name\":\"cat\",\"city\":\"Oslo\"}\n"
+    );
+    assert_eq!(
+        ox("open people.csv | where age > 30 | to csv").stdout,
+        "name,age,city\nann,31,Oslo\nbob,45,\"Paris, France\"\n"
+    );
+    assert_eq!(ox("open people.csv | to json | from json | get 1.city").stdout, "Paris, France\n");
+    assert_eq!(ox("open people.csv | columns").stdout, "name\nage\ncity\n");
+    // text from normal programs becomes lines
+    assert_eq!(ox("printf '3\\n1\\n2\\n' | sort-by | first").stdout, "1\n");
+    assert_eq!(ox("echo '{\"a\": {\"b\": [10, 20]}}' | from json | get a.b.1").stdout, "20\n");
+    assert_eq!(ox("printf 'x y\\n1 2\\n' | detect columns | get 0.y").stdout, "2\n");
+    // a > inside `where` compares; a later one still redirects
+    assert_eq!(ox("ls | where size > 1kb > out.txt; cat out.txt | grep -c big").stdout, "1\n");
+    // errors
+    let o = ox("ls | where nope > 1");
+    assert!(o.stderr.contains("no column 'nope'"), "{}", o.stderr);
+    let o = ox("where size > 1");
+    assert!(o.stderr.contains("no input"), "{}", o.stderr);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn ps_lists_this_process() {
+    let o = run("ps | where pid == $$ | get name");
+    assert_eq!(o.stdout, "oxsh\n", "{}", o.stderr);
+}

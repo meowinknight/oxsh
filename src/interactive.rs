@@ -259,6 +259,7 @@ impl Helper for Shell {
         {
             let mut names: Vec<String> = Vec::new();
             names.extend(BUILTINS.iter().map(|b| b.0.to_string()));
+            names.extend(crate::data::DATA_COMMANDS.iter().map(|b| b.0.to_string()));
             names.extend(self.functions.keys().cloned());
             names.extend(self.aliases.keys().cloned());
             names.extend(self.path_commands().names.iter().cloned());
@@ -306,7 +307,7 @@ impl Shell {
         if prefix.is_empty() || prefix.contains('/') {
             return true;
         }
-        BUILTINS.iter().any(|b| b.0.starts_with(prefix))
+        BUILTINS.iter().chain(crate::data::DATA_COMMANDS).any(|b| b.0.starts_with(prefix))
             || self.functions.keys().any(|k| k.starts_with(prefix))
             || self.aliases.keys().any(|k| k.starts_with(prefix))
             || self.path_commands().names.range(prefix.to_string()..).next().is_some_and(|n| n.starts_with(prefix))

@@ -46,6 +46,13 @@ pub struct Shell {
     pub last_bg: Option<Pid>,
     /// Status of the most recent command substitution (for `x=$(cmd)`).
     pub cmdsub_status: Option<i32>,
+    /// In a pipeline child: whether this stage's command was chosen to run as a data
+    /// command (decided by the parent, which knows the whole pipeline).
+    pub data_stage: Option<bool>,
+    /// In a pipeline child: the next stage is a data command, so send it data, not text.
+    pub data_out: bool,
+    /// In a pipeline child: stdin comes from the previous stage.
+    pub pipe_input: bool,
 
     /// Reading commands from a terminal (prompt, line editor, job notifications).
     pub interactive: bool,
@@ -128,6 +135,9 @@ impl Shell {
             last_status: 0,
             last_bg: None,
             cmdsub_status: None,
+            data_stage: None,
+            data_out: false,
+            pipe_input: false,
             interactive: false,
             job_control: false,
             jobs: Vec::new(),
@@ -260,6 +270,10 @@ impl Shell {
             Some("function")
         } else if is_builtin(name) {
             Some("builtin")
+        } else if crate::data::is_data_command(name) {
+            Some("data")
+        } else if let Some(real) = name.strip_prefix('^') {
+            self.find_command(real).map(|_| "file")
         } else if self.find_command(name).is_some() {
             Some("file")
         } else {
@@ -304,6 +318,7 @@ impl Shell {
             .iter()
             .map(String::as_str)
             .chain(BUILTINS.iter().map(|b| b.0))
+            .chain(crate::data::DATA_COMMANDS.iter().map(|b| b.0))
             .chain(self.functions.keys().map(String::as_str));
         let mut best: Option<(usize, &str)> = None;
         for cand in candidates {

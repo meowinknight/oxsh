@@ -507,6 +507,10 @@ fn type_(sh: &mut Shell, args: &[String]) -> i32 {
             Some("keyword") => out(&format!("{name} is a shell keyword\n")),
             Some("function") => out(&format!("{name} is a function\n")),
             Some("builtin") => out(&format!("{name} is a shell builtin\n")),
+            Some("data") => match sh.find_command(name) {
+                Some(p) => out(&format!("{name} is a data command (tables); ^{name} runs {p}\n")),
+                None => out(&format!("{name} is a data command (tables)\n")),
+            },
             Some(_) => out(&format!("{name} is {}\n", sh.find_command(name).unwrap_or_default())),
             None => {
                 err(&format!("type: {name}: not found"));
@@ -526,7 +530,10 @@ fn command(sh: &mut Shell, args: &[String]) -> i32 {
             for name in &args[1..] {
                 match sh.command_kind(name) {
                     Some("alias") => out(&format!("alias {name}={}\n", shell_quote(&sh.aliases[name]))),
-                    Some("file") => out(&format!("{}\n", sh.find_command(name).unwrap_or_default())),
+                    Some("file") => {
+                        out(&format!("{}\n", sh.find_command(name.trim_start_matches('^')).unwrap_or_default()))
+                    }
+                    Some("data") => out(&format!("{}\n", sh.find_command(name).unwrap_or_else(|| name.clone()))),
                     Some(_) => out(&format!("{name}\n")),
                     None => status = 1,
                 }
@@ -636,6 +643,10 @@ fn read(sh: &mut Shell, args: &[String]) -> i32 {
 fn help() -> i32 {
     out("oxsh builtins:\n\n");
     for (name, desc) in BUILTINS {
+        out(&format!("  {name:<10} {desc}\n"));
+    }
+    out("\ndata commands (they pass tables along a pipeline, e.g. ls | where size > 1mb | sort-by size):\n\n");
+    for (name, desc) in crate::data::DATA_COMMANDS {
         out(&format!("  {name:<10} {desc}\n"));
     }
     out("\nSee the README for the language, line editor keys and configuration.\n");

@@ -2,17 +2,31 @@
 
 **A friendly, interactive Unix shell written in Rust, with zero dependencies.**
 
-oxsh aims to feel like [fish](https://fishshell.com/) when you use it and like a POSIX shell when you script it:
+oxsh aims to feel like [fish](https://fishshell.com/) when you use it, to give you [nushell](https://www.nushell.sh/)-style tables without nushell's learning curve, and to read like a POSIX shell when you script it:
 
 - **Fish-style interactive features.** Syntax highlighting as you type, grey autosuggestions taken from your history, Tab completion, readable error messages, and "did you mean" hints.
+- **Tables and data, the easy way.** `ls`, `ps` and `open file.json` give you tables. You can filter and sort them with plain words: `ls | where size > 10mb | sort-by modified`. There are no closures and no type annotations, and normal programs still get normal text.
 - **POSIX-style syntax.** `if … then … fi`, `for … do … done`, `$(…)`, `&&`, `2>&1`, here-documents. The shell syntax you already know, and the syntax Stack Overflow answers are written in, mostly just works.
 - **No dependencies at all.** The line editor, glob matcher, arithmetic evaluator, job control and every system call binding are written from scratch on top of Rust's standard library. `Cargo.toml` has an empty `[dependencies]` section.
 
 ```text
-meow@arch ~/oxsh (main) ❯ for f in src/*.rs; do wc -l $f; done | sort -n | tail -3
-625 src/builtins.rs
-761 src/exec.rs
+meow@arch ~/oxsh (main) ❯ ls src | where size > 25kb | sort-by size -r
+╭───┬───────────┬──────┬─────────┬─────────────╮
+│ # │ name      │ type │ size    │ modified    │
+├───┼───────────┼──────┼─────────┼─────────────┤
+│ 0 │ data.rs   │ file │ 63.4 kB │ 2 hours ago │
+│ 1 │ parser.rs │ file │ 40.4 kB │ 2 hours ago │
+│ 2 │ exec.rs   │ file │ 30.7 kB │ 2 hours ago │
+╰───┴───────────┴──────┴─────────┴─────────────╯
+meow@arch ~/oxsh (main) ❯ ps | where mem > 500mb | select name mem
+╭───┬─────────┬──────────╮
+│ # │ name    │ mem      │
+├───┼─────────┼──────────┤
+│ 0 │ firefox │ 812.4 MB │
+╰───┴─────────┴──────────╯
+meow@arch ~/oxsh (main) ❯ for f in src/*.rs; do wc -l $f; done | sort -n | tail -2
 1087 src/parser.rs
+1384 src/data.rs
 meow@arch ~/oxsh (main) ❯ ecoh hi
 oxsh: unknown command: ecoh (did you mean 'echo'?)
 meow@arch ~/oxsh (main) [127] ❯ sleep 100
@@ -39,7 +53,13 @@ meow@arch ~/oxsh (main) [148] ❯ fg
    - [History](#history)
    - [Key bindings](#key-bindings)
    - [Multi-line commands](#multi-line-commands)
-6. [The language](#the-language)
+6. [Tables and data](#tables-and-data)
+   - [Data commands](#data-commands)
+   - [where: filtering rows](#where-filtering-rows)
+   - [Where the output goes](#where-the-output-goes)
+   - [When ls is a table and when it is the normal ls](#when-ls-is-a-table-and-when-it-is-the-normal-ls)
+   - [Recipes](#recipes)
+7. [The language](#the-language)
    - [Commands, pipelines and lists](#commands-pipelines-and-lists)
    - [Quoting](#quoting)
    - [Variables](#variables)
@@ -55,16 +75,16 @@ meow@arch ~/oxsh (main) [148] ❯ fg
    - [Functions](#functions)
    - [Aliases](#aliases)
    - [Comments](#comments)
-7. [Builtin commands](#builtin-commands)
-8. [Job control](#job-control)
-9. [Configuration](#configuration)
-10. [Environment variables oxsh uses](#environment-variables-oxsh-uses)
-11. [Exit statuses](#exit-statuses)
-12. [Differences from POSIX sh and bash](#differences-from-posix-sh-and-bash)
-13. [How it works (architecture)](#how-it-works-architecture)
-14. [Development](#development)
-15. [Roadmap](#roadmap)
-16. [FAQ](#faq)
+8. [Builtin commands](#builtin-commands)
+9. [Job control](#job-control)
+10. [Configuration](#configuration)
+11. [Environment variables oxsh uses](#environment-variables-oxsh-uses)
+12. [Exit statuses](#exit-statuses)
+13. [Differences from POSIX sh and bash](#differences-from-posix-sh-and-bash)
+14. [How it works (architecture)](#how-it-works-architecture)
+15. [Development](#development)
+16. [Roadmap](#roadmap)
+17. [FAQ](#faq)
 
 ---
 
@@ -77,10 +97,10 @@ Mostly to learn how shells really work, and to end up with one I actually enjoy 
 | bash | so-so (you need to set it up) | ✅ |
 | zsh | ✅ (with plugins) | ✅ |
 | fish | ✅ out of the box | ❌ its own syntax (`set x 1`, `end`, `(cmd)`) |
-| nushell | ✅ | ❌ a new language built around structured data |
-| **oxsh** | ✅ out of the box | ✅ |
+| nushell | ✅ tables everywhere | ❌ a new language, with types and closures to learn |
+| **oxsh** | ✅ out of the box, with tables | ✅ |
 
-oxsh tries to be fish's out-of-the-box experience on top of the POSIX syntax everyone already types. It also fixes the most common foot-gun in POSIX shells, **word splitting of variables**: in oxsh `$file` is always exactly one argument, even when it contains spaces, and you don't need to write `"$file"` everywhere (see [Word splitting: the rules](#word-splitting-the-rules)).
+oxsh tries to be fish's out-of-the-box experience on top of the POSIX syntax everyone already types. It borrows nushell's best idea, tables you can filter and sort, but keeps it simple: the data commands take plain words (`where size > 1mb`), and everything else in the shell still works on plain text. It also fixes the most common foot-gun in POSIX shells, **word splitting of variables**: in oxsh `$file` is always exactly one argument, even when it contains spaces, and you don't need to write `"$file"` everywhere (see [Word splitting: the rules](#word-splitting-the-rules)).
 
 It's also meant as a readable example of how a shell works: about 6,000 lines of commented Rust where you can see every `fork`, `pipe`, `dup2`, `setpgid` and `tcsetpgrp` call. Nothing is hidden inside a library.
 
@@ -318,6 +338,169 @@ If what you typed isn't complete yet, such as an open quote, an `if` without `fi
 ```
 
 The whole thing is saved as **one** history entry. When you recall it, the line breaks show as a dim `↵`. Ctrl+C on a continuation line throws away the whole command.
+
+---
+
+## Tables and data
+
+Some commands produce **data** instead of text: lists, records and tables with typed values. The types are text, numbers, file sizes, dates and true/false. Other commands filter, sort and reshape that data. You chain them with `|`, just like normal commands:
+
+```sh
+ls                                        # a table of files
+ls | where size > 1mb                     # only the big ones
+ls | sort-by modified -r | first 5        # the 5 newest
+ls | where name =~ .rs | get name         # just the names of .rs files
+ps | where mem > 200mb | sort-by mem -r   # memory hogs
+open data.json | get users.0.name         # dig into a JSON file
+open sales.csv | where amount > 100 | to json > big-sales.json
+```
+
+In a terminal, data is drawn as a table:
+
+```text
+❯ ls -l src | first 2
+╭───┬──────────┬──────┬────────┬─────────────┬───────────┬──────┬───────╮
+│ # │ name     │ type │ size   │ modified    │ mode      │ user │ group │
+├───┼──────────┼──────┼────────┼─────────────┼───────────┼──────┼───────┤
+│ 0 │ arith.rs │ file │ 7.8 kB │ 2 hours ago │ rw-r--r-- │ meow │ meow  │
+│ 1 │ ast.rs   │ file │ 3.8 kB │ 2 hours ago │ rw-r--r-- │ meow │ meow  │
+╰───┴──────────┴──────┴────────┴─────────────┴───────────┴──────┴───────╯
+```
+
+Tables always fit your terminal. Long columns are shortened with `…`, and if that's not enough, the last columns are replaced by a `…` column (use `select` to pick the ones you want). Directory names are blue, symlinks cyan, sizes cyan and dates magenta.
+
+A single **record** (one row, e.g. `ls | first`) is shown as a two-column key/value table. A **list** (e.g. `ls | get name`) is shown with its index. Text is printed as it is.
+
+### Data commands
+
+| Command | What it does |
+|---|---|
+| `ls [-a] [-l] [-t] [-S] [-r] [-d] [paths…]` | files as a table: name, type, size, modified. `-l` adds mode, user, group (and target for symlinks). `-a` shows hidden files, `-t` sorts by time, `-S` by size, `-r` reverses. |
+| `ps` | processes: pid, ppid, name, status, user, mem, command (read from `/proc`) |
+| `open file [--raw]` | reads a file: `.json`, `.csv` and `.tsv` become data, anything else is text. `--raw` always gives text. |
+| `where <column> <op> <value>` | keeps the rows that match ([details below](#where-filtering-rows)) |
+| `select col…` | keeps only these columns, in this order |
+| `reject col…` | drops these columns |
+| `sort-by [col] [-r]` | sorts by a column (or by the values, for a plain list). Numbers, sizes and dates sort as numbers, text alphabetically (ignoring case). `-r` reverses. |
+| `reverse` | reverses the order |
+| `first [n]`, `last [n]` | without `n`: the first/last row itself; with `n`: a table of the first/last n rows |
+| `skip [n]` | drops the first n rows (default 1) |
+| `get path` | `get name` → the name column as a list; `get 0` → the first row; `get users.0.email` → digs into nested data |
+| `length` | the number of rows (or of lines, for text) |
+| `uniq` | removes duplicate rows |
+| `columns` | the column names |
+| `describe` | what kind of data it is: `table<name: string, size: filesize> (9 rows)` |
+| `math sum\|avg\|min\|max` | over a list of numbers or sizes: `ls \| get size \| math sum` |
+| `lines` | splits text into a list of lines |
+| `detect columns` | turns column-aligned text into a table, using the first line's words as headers (the last column gets the rest of each line): `ps aux \| detect columns` |
+| `from json\|csv\|tsv\|lines` | parses text into data |
+| `to json [-r]\|csv\|tsv\|md\|text` | turns data into text. JSON is indented unless you use `-r`; `md` makes a Markdown table. |
+
+`help` lists all of them, and `type where` tells you a name is a data command.
+
+**Text goes in too.** When a normal program's output is piped into a data command, each line becomes a row, so these work:
+
+```sh
+cat names.txt | sort-by | uniq | length
+seq 1 100 | math sum                       # → 5050
+git log --format=%an | sort-by | uniq | length   # how many people committed
+curl -s https://api.github.com/repos/meowinknight/oxsh | from json | get stargazers_count
+```
+
+### where: filtering rows
+
+```text
+where <column> <operator> <value>
+```
+
+| Operator | Meaning |
+|---|---|
+| `==` (or `=`), `!=` | equal, not equal |
+| `<`, `<=`, `>`, `>=` | less, greater (numbers, sizes and dates compare as numbers, text alphabetically) |
+| `=~`, `!~` | contains / doesn't contain the text |
+| `starts-with`, `ends-with` | text starts / ends with |
+
+The value is read **as the same kind of thing as the column**, so you can write what you mean:
+
+| Column type | Write values like | Example |
+|---|---|---|
+| size | `500`, `10kb`, `1.5mb`, `2gb`, `4gib` (kb = 1000 bytes, kib = 1024) | `where size > 100mb` |
+| date | an **age**: `30s`, `10min`, `2hr`, `3day`, `1wk`, `6month`, `1yr`, or a date: `2026-01-31`, `2026-01-31 14:00` | `where modified < 1day` (changed in the last day), `where modified > 1yr` (older than a year) |
+| number | `42`, `-3`, `2.5` | `where pid == 1` |
+| text | anything | `where name =~ .rs`, `where status == running` |
+| true/false | `true`, `false` | `where enabled == true` |
+
+For a plain list (not a table), use `it` as the column: `lines | where it =~ error`.
+
+Inside `where`, the `>` and `<` right after the column name are **comparisons, not redirections**, so `where size > 1mb` needs no quotes. That's the only place oxsh treats them specially. A later `>` still redirects: `ls | where size > 1mb > big-files.txt`.
+
+If something's wrong you get a plain message, never a crash:
+
+```text
+oxsh: where: no column 'sise' (use `columns` to list them; for plain lists use `it`)
+oxsh: where: can't compare filesize with 'big' (expected a size like 10kb or 2mb)
+```
+
+### Where the output goes
+
+A data command looks at where its output is going:
+
+| Output goes to | You get |
+|---|---|
+| another data command (`ls \| where …`) | the data itself, with types intact |
+| a terminal | a table |
+| anything else: a file, a normal program, `$(…)` | **plain text**: one value per line for lists, aligned columns with a header for tables, sizes in bytes, dates as `2026-12-21 14:03:09` |
+
+So you can always hand results to normal tools:
+
+```sh
+ls | where size > 100mb | get name | xargs rm -i
+for f in $(ls | where modified < 1hr | get name); do cp $f backup/; done
+ps | where name == firefox | get pid | xargs kill
+ls | sort-by size -r | first 10 > biggest.txt
+```
+
+Use `to json`, `to csv` or `to md` when you want a specific format.
+
+### When ls is a table and when it is the normal ls
+
+`ls`, `ps`, `uniq` and `last` are also normal programs, and lots of habits and scripts depend on them. oxsh picks the version you obviously want:
+
+- **`ls` and `ps` give tables** when their output goes to the terminal or into another data command, and their options are ones the table version understands (`ls -l -a -t -S -r -d`, any combination; `ps` with no options).
+- **Otherwise they're the normal programs:** `ls | grep foo`, `ls | wc -l`, `ls > files.txt`, `ls -1`, `ls --color`, `ps aux`.
+- **`uniq` and `last`** are the data versions only when data is piped into them (`ls | last 3`). `sort file | uniq` is the normal `uniq`, and `last` alone is the login history.
+- **`^name` always runs the normal program**, like in nushell: `^ls`, `^ps -ef`. It also skips functions and aliases with that name.
+- A function or alias with the same name always wins.
+
+### Recipes
+
+```sh
+# biggest files in this folder
+ls | sort-by size -r | first 10
+
+# what changed today
+ls -a | where modified < 1day
+
+# how much space all the .log files take
+ls | where name ends-with .log | get size | math sum
+
+# folders only, newest first
+ls -t | where type == dir
+
+# who is using memory
+ps | sort-by mem -r | first 5 | select name mem
+
+# zombie processes
+ps | where status == zombie
+
+# JSON: pretty-print, dig in, convert
+open package.json | get dependencies
+curl -s https://api.github.com/users/meowinknight | from json | select login public_repos
+open data.csv | to json > data.json
+
+# turn any column-aligned output into a table
+ps aux | detect columns | sort-by %CPU -r | first 5 | select USER %CPU COMMAND
+```
 
 ---
 
@@ -792,6 +975,8 @@ oxsh: unknown command: gti (did you mean 'git'?)
 
 The deliberate differences:
 
+1. **Data commands** (see [Tables and data](#tables-and-data)): `ls` and `ps` print tables when their output goes to a terminal or a data command, and `where` treats `<`/`>` after its column name as comparisons. `^name` runs the program `name`.
+
 1. **Variables are never word-split or globbed** (see [Word splitting](#word-splitting-the-rules)). `$(…)` still splits on whitespace. `IFS` is not used.
 2. **A syntax error anywhere means nothing runs**: whole scripts are parsed before running.
 3. **Text files without a `#!` line** run by oxsh are run as oxsh scripts, not `/bin/sh` scripts.
@@ -828,6 +1013,7 @@ src/
 ├── glob.rs         wildcard matching and directory walking (*, ?, [..], **)
 ├── exec.rs         the executor: lists, pipelines, fork/exec, redirections, functions, loops
 ├── jobs.rs         the job table, waiting, fg/bg, stop and termination reporting
+├── data.rs         tables: values, ls/ps/open, where/sort-by/get/…, JSON and CSV, table drawing
 ├── builtins.rs     cd, export, read, kill, jobs, … (everything in the builtin table)
 ├── editor.rs       the line editor: raw mode, key decoding, redraw, history search, completion menu
 ├── interactive.rs  highlighting, completion and autosuggestion logic; the prompt
@@ -866,6 +1052,10 @@ tests/
 
 5. **Waiting.** `jobs.rs` waits for the job's processes with `waitpid(…, WUNTRACED)`, so it also notices when they're *stopped*. Then it takes the terminal back (`tcsetpgrp`) and restores the shell's terminal modes. A stopped job keeps its own saved terminal modes for `fg` to restore. Background jobs are collected without blocking (`WNOHANG`) before each prompt.
 
+### How data travels through a pipeline
+
+Every stage of a pipeline is its own process, so tables can't just be handed from one command to the next in memory. Before forking, the shell looks at the whole pipeline and decides which stages run as data commands. Each child is told whether the **next** stage is one. A data command whose output feeds another data command writes a small marker (an ASCII record separator plus `OXSH-DATA`) followed by JSON, where file sizes and dates are kept as tagged values so they survive the trip. The receiving command sees the marker and parses the data back. Anything without the marker is treated as text. A data command whose output goes anywhere else renders a table for a terminal, or plain text otherwise. The JSON parser and writer, the CSV parser and the table renderer are all in `data.rs`, with no libraries.
+
 ### Why no dependencies?
 
 Partly a challenge, partly to keep it easy to learn from: every system call oxsh makes is declared in `sys.rs` in about 30 lines of `extern "C"`, with the struct layouts written out. You can read exactly what a shell asks of the kernel. The price is portability: those declarations target **Linux x86_64** (struct `termios` layout, constant values like `TIOCGWINSZ`). A `libc`-crate port would be easy if anyone needs macOS or BSD.
@@ -898,6 +1088,8 @@ CI (GitHub Actions, `.github/workflows/ci.yml`) runs build, tests and clippy on 
 
 Roughly in order:
 
+- [ ] More data commands: `group-by`, `insert`/`update` columns, `each` with a simple template, `sys`, `du`
+- [ ] `ls` and `ps` columns configurable in the config file
 - [ ] `set -e` / `-u` / `-x` / `pipefail`
 - [ ] The rest of POSIX parameter expansion (`${x#pat}`, `${x%pat}`, `${x:=y}`, `${x:?}`, `${x:+y}`), plus `${x/a/b}`
 - [ ] `trap`, `printf` builtin, `test`/`[` builtin (faster, and works without coreutils)

@@ -10,6 +10,7 @@
 mod arith;
 mod ast;
 mod builtins;
+mod data;
 mod editor;
 mod exec;
 mod expand;

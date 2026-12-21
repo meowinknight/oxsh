@@ -421,3 +421,52 @@ mod tests {
         assert_eq!(signal_name(11), "SIGSEGV");
     }
 }
+
+// ------------------------------------------------------------ local time
+
+/// `struct tm` on Linux x86_64 (glibc and musl).
+#[repr(C)]
+struct Tm {
+    tm_sec: c_int,
+    tm_min: c_int,
+    tm_hour: c_int,
+    tm_mday: c_int,
+    tm_mon: c_int,
+    tm_year: c_int,
+    tm_wday: c_int,
+    tm_yday: c_int,
+    tm_isdst: c_int,
+    tm_gmtoff: i64,
+    tm_zone: *const c_char,
+}
+
+unsafe extern "C" {
+    fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+    fn tzset();
+}
+
+/// The local time zone's offset from UTC, in seconds, at time `t` (follows `TZ`
+/// and daylight saving time).
+pub fn utc_offset(t: i64) -> i64 {
+    let mut tm = Tm {
+        tm_sec: 0,
+        tm_min: 0,
+        tm_hour: 0,
+        tm_mday: 0,
+        tm_mon: 0,
+        tm_year: 0,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: 0,
+        tm_gmtoff: 0,
+        tm_zone: std::ptr::null(),
+    };
+    // SAFETY: both pointers are valid for the duration of the call.
+    unsafe {
+        tzset();
+        if localtime_r(&t, &mut tm).is_null() {
+            return 0;
+        }
+    }
+    tm.tm_gmtoff
+}

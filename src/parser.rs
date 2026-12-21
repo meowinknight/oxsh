@@ -489,6 +489,20 @@ impl Parser {
         loop {
             self.skip_blanks()?;
             let Some(c) = self.peek() else { break };
+            // `where size > 1kb`: in a `where`, a lone < > <= >= after the column name is
+            // a comparison, not a redirection
+            if matches!(c, '<' | '>')
+                && cmd.words.len() == 2
+                && matches!(cmd.words[0].as_slice(), [Seg::Lit(w)] if w == "where")
+            {
+                let len = if self.peek_at(1) == Some('=') { 2 } else { 1 };
+                if matches!(self.peek_at(len), None | Some(' ' | '\t')) {
+                    let op: String = self.s[self.i..self.i + len].iter().collect();
+                    self.i += len;
+                    cmd.words.push(vec![Seg::Lit(op)]);
+                    continue;
+                }
+            }
             if self.at_redirect() {
                 cmd.redirs.extend(self.parse_redirect()?);
                 continue;
