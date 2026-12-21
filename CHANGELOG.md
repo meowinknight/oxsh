@@ -2,6 +2,10 @@
 
 oxsh follows [semantic versioning](https://semver.org/): while it's 0.x, a new minor version (0.3.0) adds features and a patch version (0.3.1) fixes bugs.
 
+## v0.2.1
+
+- Tests no longer assume that folders are small (on most Linux filesystems a folder's own size is 4 kB), so CI passes on Ubuntu.
+
 ## v0.2.0: tables
 
 - **Data commands, nu-style but simple:** `ls`, `ps` and `open` give tables; `where`, `select`, `reject`, `sort-by`, `reverse`, `first`, `last`, `skip`, `get`, `length`, `uniq`, `columns`, `describe`, `math`, `lines`, `detect columns`, `from` and `to` work on them.

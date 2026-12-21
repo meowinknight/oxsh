@@ -283,9 +283,9 @@ fn data_tables() {
         .unwrap();
     let ox = |s: &str| oxsh_in(&d, s, "");
     // a data source piped into data commands, printed as text (stdout isn't a terminal)
-    assert_eq!(ox("ls | where size > 1kb | get name").stdout, "big.bin\n");
+    assert_eq!(ox("ls | where type == file | where size > 1kb | get name").stdout, "big.bin\n");
     assert_eq!(ox("ls | where type == dir | get name").stdout, "sub\n");
-    assert_eq!(ox("ls | sort-by size -r | first 2 | get name").stdout, "big.bin\npeople.csv\n");
+    assert_eq!(ox("ls | where type == file | sort-by size -r | first 2 | get name").stdout, "big.bin\npeople.csv\n");
     assert_eq!(ox("ls | where name =~ .txt | length").stdout, "1\n");
     assert_eq!(ox("ls | where modified < 1hr | length").stdout, "4\n");
     // ls straight into a normal program is the normal ls
@@ -310,7 +310,7 @@ fn data_tables() {
     assert_eq!(ox("echo '{\"a\": {\"b\": [10, 20]}}' | from json | get a.b.1").stdout, "20\n");
     assert_eq!(ox("printf 'x y\\n1 2\\n' | detect columns | get 0.y").stdout, "2\n");
     // a > inside `where` compares; a later one still redirects
-    assert_eq!(ox("ls | where size > 1kb > out.txt; cat out.txt | grep -c big").stdout, "1\n");
+    assert_eq!(ox("ls | where size > 4500 > out.txt; cat out.txt | grep -c big").stdout, "1\n");
     // errors
     let o = ox("ls | where nope > 1");
     assert!(o.stderr.contains("no column 'nope'"), "{}", o.stderr);
