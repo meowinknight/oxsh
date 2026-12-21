@@ -81,6 +81,17 @@ impl Shell {
         let last = t.rsplit(|c: char| c.is_whitespace() || "|;&(".contains(c)).next().unwrap_or("");
         keeps_command_position(last)
     }
+
+    /// Is the word starting after `before` the first argument of `help`?
+    fn is_help_argument(&self, before: &[char]) -> bool {
+        let text: String = before.iter().collect();
+        let Some(rest) = text.strip_suffix(char::is_whitespace) else { return false };
+        let rest = rest.trim_end();
+        let Some(head) = rest.strip_suffix("help") else { return false };
+        let chars: Vec<char> = head.chars().collect();
+        (head.is_empty() || head.ends_with(|c: char| c.is_whitespace() || "|;&(".contains(c)))
+            && self.in_command_position(&chars)
+    }
 }
 
 impl Helper for Shell {
@@ -252,6 +263,11 @@ impl Helper for Shell {
             let mut names: Vec<&String> = self.vars.keys().filter(|k| k.starts_with(var)).collect();
             names.sort();
             cands = names.into_iter().map(|n| format!("${n}")).collect();
+        } else if self.is_help_argument(&c[..start]) {
+            let mut names: Vec<&str> = crate::help::names().filter(|n| n.starts_with(&word)).collect();
+            names.sort();
+            names.dedup();
+            cands = names.into_iter().map(|n| escape_for_shell(n) + " ").collect();
         } else if self.in_command_position(&c[..start])
             && !word.contains('/')
             && !word.starts_with('~')
@@ -498,6 +514,16 @@ mod tests {
         let c = sh.complete("echo $OXSH_TEST_V", 17);
         assert_eq!(c.candidates, vec!["$OXSH_TEST_VAR".to_string()]);
         assert_eq!(c.start, 5);
+    }
+
+    #[test]
+    fn completes_help_topics() {
+        let sh = Shell::new("oxsh".into(), vec![]);
+        assert_eq!(sh.complete("help ke", 7).candidates, vec!["keys ".to_string()]);
+        assert_eq!(sh.complete("ls | help sort", 14).candidates, vec!["sort-by ".to_string()]);
+        // only the first argument of help itself
+        assert!(!sh.complete("echo help ke", 12).candidates.contains(&"keys ".to_string()));
+        assert!(!sh.complete("help keys ke", 12).candidates.contains(&"keys ".to_string()));
     }
 
     #[test]

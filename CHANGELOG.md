@@ -2,6 +2,17 @@
 
 oxsh follows [semantic versioning](https://semver.org/): while it's 0.x, a new minor version (0.3.0) adds features and a patch version (0.3.1) fixes bugs.
 
+## v0.4.0: help that teaches
+
+- **`help <command>`** shows a short page for every builtin, data command and keyword (`if`, `for`, `while`, `case`, `function`): what it does, its usage, a few plain sentences, examples with comments, and related commands. Tab completes the name.
+- **`help`** on its own is now a grouped overview (Files, Programs, Tables: filter and shape, Text and files, Shell, Scripting) with one line per command.
+- **Help topics:** `help keys` (every keyboard shortcut), `help tables` (tables in one minute), `help config` (where your config file is, with examples).
+- **`--help` on data commands** like `where`, `sort-by` and `get` shows the same page. `ls`, `ps`, `du`, `uniq` and `last` keep the normal programs' `--help`.
+- **Errors that teach:** usage errors end with `(try: help where)`; misspelled columns get a suggestion (`no column 'sise' - did you mean 'size'?`) in `where`, `select`, `reject`, `sort-by`, `get`, `each` and `count-by`; so do formats and operations (`from jsno`, `math summ`); and asking plain text for a column explains how to make it a table.
+- **A one-time welcome** the first time you start oxsh interactively, with two commands to try. Never in scripts or `-c`.
+- `reject` now tells you when a column doesn't exist instead of ignoring it.
+- Fixed: `select`, `sort-by` and `get` on an empty table (when `where` matched nothing) gave a "no column" error instead of nothing.
+
 ## v0.3.0: each, count-by, sys, du
 
 - **`each`** runs a command for every row: `ls | where size > 1gb | each rm {name}`, `ls | get name | each echo {}`. Values are always passed safely, even file names with spaces, quotes, `;` or `$`.

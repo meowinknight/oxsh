@@ -91,7 +91,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("export", "export variables to child processes"),
     ("false", "fail"),
     ("fg", "bring a job to the foreground"),
-    ("help", "list builtins"),
+    ("help", "show help: help, help <command>, help keys, help tables"),
     ("history", "show command history (-c clears it)"),
     ("jobs", "list jobs"),
     ("kill", "send a signal to a process or %job"),
@@ -309,7 +309,7 @@ impl Shell {
 
     /// A close match for an unknown command name, for "did you mean" hints.
     pub fn suggest_command(&self, name: &str) -> Option<String> {
-        if name.len() < 2 || name.contains('/') {
+        if name.contains('/') {
             return None;
         }
         let cache = self.path_commands();
@@ -320,18 +320,41 @@ impl Shell {
             .chain(BUILTINS.iter().map(|b| b.0))
             .chain(crate::data::DATA_COMMANDS.iter().map(|b| b.0))
             .chain(self.functions.keys().map(String::as_str));
-        let mut best: Option<(usize, &str)> = None;
-        for cand in candidates {
-            if cand.len().abs_diff(name.len()) > 2 {
-                continue;
-            }
-            let d = edit_distance(name, cand);
-            if d <= 2 && d < name.len() / 2 + 1 && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, cand));
-            }
-        }
-        best.map(|(_, c)| c.to_string())
+        closest(name, candidates).map(str::to_string)
     }
+
+    /// The interactive config file: `$XDG_CONFIG_HOME/oxsh/config.oxsh`, or
+    /// `~/.config/oxsh/config.oxsh`.
+    pub fn config_path(&self) -> std::path::PathBuf {
+        match self.peek_var("XDG_CONFIG_HOME") {
+            Some(d) if !d.is_empty() => std::path::PathBuf::from(d),
+            _ => std::path::PathBuf::from(self.home()).join(".config"),
+        }
+        .join("oxsh/config.oxsh")
+    }
+}
+
+/// The candidate closest to a misspelled `word`, if it's close enough to be what was
+/// meant (for "did you mean" hints): `sise` → `size`, `jsno` → `json`.
+pub fn closest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    // count characters, not bytes, so `ößé` is a 3-letter word
+    let len = word.chars().count();
+    if len < 2 {
+        return None;
+    }
+    let lower = word.to_lowercase();
+    let mut best: Option<(usize, &str)> = None;
+    for cand in candidates {
+        if cand == word || cand.chars().count().abs_diff(len) > 2 {
+            continue;
+        }
+        let d = edit_distance(&lower, &cand.to_lowercase());
+        // one typo in a short word, two in a longer one
+        if d <= (len / 3).clamp(1, 2) && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, cand));
+        }
+    }
+    best.map(|(_, c)| c)
 }
 
 /// Levenshtein distance (with transpositions counting as one edit).
@@ -366,6 +389,20 @@ mod tests {
         assert_eq!(edit_distance("gti", "git"), 1);
         assert_eq!(edit_distance("ls", "ls"), 0);
         assert_eq!(edit_distance("kitten", "sitting"), 3);
+    }
+
+    #[test]
+    fn closest_matches() {
+        let cols = ["name", "type", "size", "modified"];
+        assert_eq!(closest("sise", cols), Some("size"));
+        assert_eq!(closest("Size", cols), Some("size"));
+        assert_eq!(closest("modifed", cols), Some("modified"));
+        assert_eq!(closest("nope", cols), None);
+        assert_eq!(closest("x", cols), None);
+        assert_eq!(closest("jsno", ["json", "csv"]), Some("json"));
+        assert_eq!(closest("summ", ["sum", "avg"]), Some("sum"));
+        // short words with multi-byte letters allow one typo, not two
+        assert_eq!(closest("äöü", ["aöu"]), None);
     }
 
     #[test]

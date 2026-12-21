@@ -5,7 +5,7 @@
 //! redirections (which `dup2` over fds 1 and 2) apply to them.
 
 use crate::jobs::ProcState;
-use crate::shell::{BUILTINS, Flow, Shell};
+use crate::shell::{Flow, Shell};
 use crate::sys;
 use std::io::Write;
 
@@ -39,7 +39,7 @@ pub fn run(sh: &mut Shell, argv: &[String]) -> i32 {
         "continue" => flow(sh, args, "continue"),
         "shift" => shift(sh, args),
         "read" => read(sh, args),
-        "help" => help(),
+        "help" => crate::help::help(sh, args),
         other => {
             err(&format!("{other}: not a builtin"));
             1
@@ -638,19 +638,6 @@ fn read(sh: &mut Shell, args: &[String]) -> i32 {
         }
     }
     if eof && bytes.is_empty() { 1 } else { 0 }
-}
-
-fn help() -> i32 {
-    out("oxsh builtins:\n\n");
-    for (name, desc) in BUILTINS {
-        out(&format!("  {name:<10} {desc}\n"));
-    }
-    out("\ndata commands (they pass tables along a pipeline, e.g. ls | where size > 1mb | sort-by size):\n\n");
-    for (name, desc) in crate::data::DATA_COMMANDS {
-        out(&format!("  {name:<10} {desc}\n"));
-    }
-    out("\nSee the README for the language, line editor keys and configuration.\n");
-    0
 }
 
 #[cfg(test)]

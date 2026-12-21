@@ -352,7 +352,7 @@ fn each_runs_a_command_per_row() {
     assert_eq!(ox("printf 'a\\nb\\n' > l.txt; each echo [{}] < l.txt").stdout, "[a]\n[b]\n");
     // mistakes are caught before anything runs
     let o = ox("open people.csv | each echo {nmae}");
-    assert!(o.stderr.contains("no column 'nmae' (columns: name, age)"), "{}", o.stderr);
+    assert!(o.stderr.contains("no column 'nmae' - did you mean 'name'?"), "{}", o.stderr);
     assert_eq!(o.stdout, "");
     let o = ox("open people.csv | each echo hi");
     assert!(o.stderr.contains("no {column}"), "{}", o.stderr);
@@ -431,4 +431,144 @@ fn sys_and_ps_columns() {
     assert_eq!(run("ps | where pid == $$ | get 0.cpu | describe").stdout, "float\n");
     assert_eq!(run("ps | where pid == $$ | get 0.time | describe").stdout, "duration\n");
     assert_eq!(run("ps | where pid == $$ | where time < 1hr | length").stdout, "1\n");
+}
+
+#[test]
+fn help_pages() {
+    // the overview: groups, then the hint line
+    let o = run("help");
+    assert_eq!(o.status, 0);
+    for group in ["Files", "Programs", "Tables: filter and shape", "Text and files", "Shell"] {
+        assert!(o.stdout.contains(&format!("\n{group}\n")), "{group}: {}", o.stdout);
+    }
+    assert!(o.stdout.ends_with("help <command> shows examples, help keys shows keyboard shortcuts\n"));
+    // a page: summary, usage, explanation, examples, see also; no colors without a terminal
+    let o = run("help where");
+    assert!(o.stdout.starts_with("where - keep the rows that match\n"), "{}", o.stdout);
+    assert!(o.stdout.contains("Usage: where <column> <operator> <value>"));
+    assert!(o.stdout.contains("ls | where size > 1mb"));
+    assert!(o.stdout.contains("See also: select"));
+    assert!(!o.stdout.contains('\x1b'));
+    // builtins, keywords and topics
+    assert!(run("help cd").stdout.starts_with("cd - "));
+    assert!(run("help until").stdout.starts_with("while - "));
+    assert!(run("help keys").stdout.contains("Ctrl+R"));
+    assert!(run("help tables").stdout.contains("sort-by mem -r"));
+    let o = run("XDG_CONFIG_HOME=/nowhere; help config");
+    assert!(o.stdout.contains("alias ll="), "{}", o.stdout);
+    assert!(o.stdout.contains("Your config file: /nowhere/oxsh/config.oxsh (it doesn't exist yet)"), "{}", o.stdout);
+    // unknown names
+    let o = run("help wher");
+    assert_eq!(o.status, 1);
+    assert!(o.stderr.contains("no help for 'wher' - did you mean 'where'?"), "{}", o.stderr);
+    let o = run("help sh");
+    assert!(o.stderr.contains("it's a program, not part of oxsh (try: sh --help or man sh)"), "{}", o.stderr);
+}
+
+#[test]
+fn dash_dash_help_on_data_commands() {
+    assert_eq!(run("where --help").stdout, run("help where").stdout);
+    assert_eq!(run("sort-by --help").stdout, run("help sort-by").stdout);
+    assert_eq!(run("echo x | get --help").stdout, run("help get").stdout);
+    // ls is also a normal program: its --help is the program's own
+    let o = run("ls --help");
+    assert!(!o.stdout.starts_with("ls - list files as a table"), "{}", o.stdout);
+}
+
+#[test]
+fn errors_that_teach() {
+    let d = tempdir("teach");
+    std::fs::write(d.join("people.csv"), "name,size\nann,31\nbob,45\n").unwrap();
+    let ox = |s: &str| oxsh_in(&d, s, "").stderr;
+    // usage errors point at the help page
+    assert!(ox("open people.csv | where size").ends_with("(try: help where)\n"), "{}", ox("where"));
+    assert!(ox("open people.csv | select").contains("(try: help select)"));
+    assert!(ox("open people.csv | first x").contains("(try: help first)"));
+    // misspelled columns
+    for cmd in ["where sise > 1", "select sise", "reject sise", "sort-by sise", "get sise", "count-by sise"] {
+        let e = ox(&format!("open people.csv | {cmd}"));
+        assert!(e.contains("no column 'sise' - did you mean 'size'?"), "{cmd}: {e}");
+    }
+    assert!(ox("open people.csv | each echo {sise}").contains("did you mean 'size'?"));
+    assert!(ox("open people.csv | get 0.nmae").contains("no field 'nmae' - did you mean 'name'?"));
+    // nothing close: the list of columns
+    assert!(ox("open people.csv | where xyz == 1").contains("(columns: name, size)"));
+    // misspelled sub-words
+    assert!(ox("open people.csv | to jsno").contains("unknown format 'jsno' - did you mean 'json'?"));
+    assert!(ox("echo 1 | from jsno").contains("unknown format 'jsno' - did you mean 'json'?"));
+    assert!(ox("echo 1 | math summ").contains("unknown operation 'summ' - did you mean 'sum'?"));
+    assert!(ox("echo a | detect colums").contains("did you mean 'columns'?"));
+    assert!(ox("open people.csv | where size =! 1").contains("unknown operator '=!'"));
+    // plain text has no columns
+    for cmd in ["where name == ann", "sort-by name", "select name"] {
+        let e = ox(&format!("cat people.csv | {cmd}"));
+        assert!(e.contains("the input is plain text"), "{cmd}: {e}");
+        assert!(e.contains("detect columns, from csv or from json"), "{cmd}: {e}");
+    }
+    assert_eq!(oxsh_in(&d, "cat people.csv | where it =~ ann", "").stdout, "ann,31\n");
+    // an empty table is fine to select, sort and get from
+    assert_eq!(
+        oxsh_in(&d, "open people.csv | where size > 100 | select name | sort-by name | get name", "").stdout,
+        ""
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn no_welcome_in_scripts() {
+    let d = tempdir("welcome");
+    let o = Command::new(env!("CARGO_BIN_EXE_oxsh"))
+        .args(["-c", "echo hi"])
+        .env("HOME", &d)
+        .env("XDG_DATA_HOME", d.join("data"))
+        .env_remove("OXSH_HISTFILE")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "hi\n");
+    assert!(!d.join("data/oxsh/welcomed").exists());
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// Starts an interactive oxsh (-i, commands on stdin) with its home in `home`.
+fn interactive_in(home: &std::path::Path, stdin: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxsh"))
+        .arg("-i")
+        .current_dir(home)
+        .env("HOME", home)
+        .env_remove("OXSH_HISTFILE")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run oxsh");
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned()
+}
+
+#[test]
+fn welcome_only_the_first_time() {
+    let d = tempdir("welcome-once");
+    assert!(interactive_in(&d, "exit\n").contains("Welcome to oxsh!"));
+    assert!(d.join(".local/share/oxsh/welcomed").exists());
+    assert!(!interactive_in(&d, "exit\n").contains("Welcome to oxsh!"));
+    // the marker follows OXSH_HISTFILE's folder; a history of /dev/null means "save nothing"
+    let o = Command::new(env!("CARGO_BIN_EXE_oxsh"))
+        .arg("-i")
+        .env("HOME", &d)
+        .env("OXSH_HISTFILE", "/dev/null")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("Welcome to oxsh!"));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn plain_lists_are_not_called_text() {
+    let e = run("echo '[\"a\", \"b\"]' | from json | where name == a").stderr;
+    assert!(e.contains("no column 'name': the input is a plain list, not a table"), "{e}");
+    let e = run("printf 'a\\nb\\n' | where name == a").stderr;
+    assert!(e.contains("the input is plain text (lines), not a table"), "{e}");
 }

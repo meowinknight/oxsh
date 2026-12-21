@@ -16,6 +16,7 @@ mod editor;
 mod exec;
 mod expand;
 mod glob;
+mod help;
 mod history;
 mod interactive;
 mod jobs;
@@ -35,7 +36,8 @@ const USAGE: &str = "usage: oxsh [-i] [-n] [-c commands [name [args...]] | scrip
   --version     print the version
   --help        print this help
 
-Config: ~/.config/oxsh/config.oxsh runs at the start of every interactive session.";
+Config: ~/.config/oxsh/config.oxsh runs at the start of every interactive session.
+Inside oxsh, type help to see every command, or help <command> for examples.";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -167,11 +169,8 @@ fn interactive_loop(sh: &mut Shell) {
     init_job_control(sh);
     sh.history = history::load();
 
-    let config = match std::env::var("XDG_CONFIG_HOME") {
-        Ok(d) if !d.is_empty() => std::path::PathBuf::from(d),
-        _ => std::path::PathBuf::from(sh.home()).join(".config"),
-    }
-    .join("oxsh/config.oxsh");
+    help::welcome_once();
+    let config = sh.config_path();
     if config.is_file()
         && let Ok(text) = std::fs::read_to_string(&config)
     {

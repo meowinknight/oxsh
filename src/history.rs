@@ -19,6 +19,14 @@ pub fn path() -> Option<PathBuf> {
     Some(base.join("oxsh/history"))
 }
 
+/// The file whose existence means the one-time welcome was shown: `welcomed`, next to
+/// the history file.
+pub fn welcome_marker() -> Option<PathBuf> {
+    let p = path()?;
+    let dir = p.parent().filter(|d| !d.as_os_str().is_empty())?;
+    Some(dir.join("welcomed"))
+}
+
 fn encode(entry: &str) -> String {
     entry.replace('\\', "\\\\").replace('\n', "\\n")
 }

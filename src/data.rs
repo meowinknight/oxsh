@@ -128,6 +128,11 @@ impl Shell {
 /// Runs a data command. `has_input`: something is piped or redirected into it.
 pub fn run(sh: &mut Shell, argv: &[String], has_input: bool) -> i32 {
     let name = argv[0].as_str();
+    // `where --help` shows the help page; the ones that are also programs keep their own
+    if argv.get(1).map(String::as_str) == Some("--help") && !ALSO_PROGRAMS.contains(&name) {
+        crate::help::print_page(name);
+        return 0;
+    }
     let input = if is_source(name) || !has_input {
         Value::Nothing
     } else {
@@ -154,10 +159,54 @@ pub fn run(sh: &mut Shell, argv: &[String], has_input: bool) -> i32 {
             0
         }
         Err(e) => {
-            eprintln!("oxsh: {name}: {e}");
+            eprintln!("oxsh: {name}: {}", with_hint(name, e));
             if catch && sys::interrupted() { 130 } else { 1 }
         }
     }
+}
+
+/// Data commands that are also normal programs: their `--help` is the program's.
+const ALSO_PROGRAMS: &[&str] = &["ls", "ps", "du", "uniq", "last"];
+
+/// Ends a usage error with where to learn more: `... (try: help where)`.
+fn with_hint(name: &str, e: String) -> String {
+    if e.contains("usage:") { format!("{e} (try: help {name})") } else { e }
+}
+
+/// "no column 'sise' - did you mean 'size'?", or the list of columns when nothing is close.
+fn no_column(col: &str, names: &[String]) -> String {
+    let first = col.split('.').next().unwrap_or(col);
+    match crate::shell::closest(first, names.iter().map(String::as_str)) {
+        Some(s) => format!("no column '{col}' - did you mean '{s}'?"),
+        None if names.is_empty() => format!("no column '{col}': there are no columns here"),
+        None => format!("no column '{col}' (columns: {})", names.join(", ")),
+    }
+}
+
+/// An unknown sub-word like `from jsno`: says which ones exist, and which was meant.
+fn unknown_word(what: &str, word: &str, valid: &[&str], usage: &str) -> String {
+    match crate::shell::closest(word, valid.iter().copied()) {
+        Some(s) => format!("unknown {what} '{word}' - did you mean '{s}'?\n{usage}"),
+        None => format!("unknown {what} '{word}'\n{usage}"),
+    }
+}
+
+/// Plain text (or a list of plain lines), not a table: it has no columns.
+fn is_plain_text(v: &Value) -> bool {
+    match v {
+        Value::Str(_) => true,
+        Value::List(l) => !l.is_empty() && l.iter().all(|x| matches!(x, Value::Str(_))),
+        _ => false,
+    }
+}
+
+/// The error for asking plain text for a column, with ways to make it a table.
+fn plain_text_has_no(col: &str, input: &Value, tip: &str) -> String {
+    let what = if matches!(input, Value::Str(_)) { "plain text (lines)" } else { "a plain list" };
+    let tip = if tip.is_empty() { String::new() } else { format!("\n  {tip}") };
+    format!(
+        "no column '{col}': the input is {what}, not a table{tip}\n  to make it a table, use detect columns, from csv or from json first"
+    )
 }
 
 /// Reads the command's input: data from a data command, text from anything else,
@@ -227,19 +276,28 @@ fn exec(name: &str, args: &[String], input: Value) -> Res<Value> {
         "math" => math(args, input),
         "lines" => Ok(Value::List(lines(&text_of(input)?))),
         "detect" => {
-            if args.first().map(String::as_str) != Some("columns") {
-                return Err("usage: detect columns".into());
+            const USAGE: &str = "usage: detect columns";
+            match args.first().map(String::as_str) {
+                Some("columns") => Ok(detect_columns(&text_of(input)?)),
+                Some(w) => Err(unknown_word("word", w, &["columns"], USAGE)),
+                None => Err(USAGE.into()),
             }
-            Ok(detect_columns(&text_of(input)?))
         }
         "from" => {
+            const USAGE: &str = "usage: from json|csv|tsv|lines";
+            let format = args.first().map(String::as_str);
+            match format {
+                None => return Err(USAGE.into()),
+                Some("json" | "csv" | "tsv" | "lines") => {}
+                Some(f) => return Err(unknown_word("format", f, &["json", "csv", "tsv", "lines"], USAGE)),
+            }
             let text = text_of(input)?;
-            match args.first().map(String::as_str) {
+            match format {
                 Some("json") => parse_json(&text, false),
                 Some("csv") => parse_csv(&text, ','),
                 Some("tsv") => parse_csv(&text, '\t'),
                 Some("lines") => Ok(Value::List(lines(&text))),
-                _ => Err("usage: from json|csv|tsv|lines".into()),
+                _ => Err(USAGE.into()),
             }
         }
         "to" => Ok(Value::Str(match args.first().map(String::as_str) {
@@ -254,7 +312,11 @@ fn exec(name: &str, args: &[String], input: Value) -> Res<Value> {
             Some("tsv") => to_csv(&input, '\t'),
             Some("md") => to_md(&input),
             Some("text") => plain(&input),
-            _ => return Err("usage: to json|csv|tsv|md|text".into()),
+            Some(f) => {
+                let usage = "usage: to json|csv|tsv|md|text";
+                return Err(unknown_word("format", f, &["json", "csv", "tsv", "md", "text"], usage));
+            }
+            None => return Err("usage: to json|csv|tsv|md|text".into()),
         })),
         _ => Err("not a data command".into()),
     }
@@ -375,7 +437,12 @@ fn where_(args: &[String], input: Value) -> Res<Value> {
         _ => return Err(USAGE.into()),
     };
     if !matches!(op, "==" | "=" | "!=" | "<" | "<=" | ">" | ">=" | "=~" | "!~" | "starts-with" | "ends-with") {
-        return Err(format!("unknown operator '{op}'\n{USAGE}"));
+        let ops = ["==", "!=", "<", "<=", ">", ">=", "=~", "!~", "starts-with", "ends-with"];
+        return Err(unknown_word("operator", op, &ops, USAGE));
+    }
+    if path != "it" && path != "value" && is_plain_text(&input) {
+        let tip = format!("use it for the whole line: where it {op} {lit}");
+        return Err(plain_text_has_no(path, &input, &tip));
     }
     let rows = as_list(input)?;
     if rows.is_empty() {
@@ -384,20 +451,24 @@ fn where_(args: &[String], input: Value) -> Res<Value> {
     let now = now();
     let mut out = Vec::new();
     let mut found = false;
-    for row in rows {
+    for row in &rows {
         let cell = if path == "it" || !matches!(row, Value::Record(_)) && path == "value" {
             Some(row.clone())
         } else {
-            get(&row, path).ok()
+            get(row, path).ok()
         };
         let Some(cell) = cell else { continue };
         found = true;
         if compare(&cell, op, &lit, now)? {
-            out.push(row);
+            out.push(row.clone());
         }
     }
     if !found {
-        return Err(format!("no column '{path}' (use `columns` to list them; for plain lists use `it`)"));
+        let names = column_names(&Value::List(rows));
+        if names.is_empty() {
+            return Err(format!("no column '{path}': these are plain values, so use it: where it {op} {lit}"));
+        }
+        return Err(no_column(path, &names));
     }
     Ok(Value::List(out))
 }
@@ -538,14 +609,20 @@ pub fn parse_date(s: &str) -> Option<i64> {
 }
 
 fn select(args: &[String], input: Value, keep: bool) -> Res<Value> {
+    let name = if keep { "select" } else { "reject" };
     if args.is_empty() {
-        return Err(format!("usage: {} <column>...", if keep { "select" } else { "reject" }));
+        return Err(format!("usage: {name} <column>..., e.g. {name} name size"));
+    }
+    if is_plain_text(&input) {
+        return Err(plain_text_has_no(&args[0], &input, ""));
     }
     let cols = column_names(&input);
-    for a in args {
-        if keep && !cols.contains(a) {
-            return Err(format!("no column '{a}' (columns: {})", cols.join(", ")));
-        }
+    // an empty table (nothing matched earlier) has no columns to check
+    let empty = matches!(&input, Value::Nothing) || matches!(&input, Value::List(l) if l.is_empty());
+    if let Some(a) = args.iter().find(|a| !cols.contains(a))
+        && !empty
+    {
+        return Err(no_column(a, &cols));
     }
     let pick = |r: Vec<(String, Value)>| -> Vec<(String, Value)> {
         if keep {
@@ -587,12 +664,17 @@ pub fn cmp_values(a: &Value, b: &Value) -> Ordering {
 
 fn sort_by(args: &[String], input: Value) -> Res<Value> {
     let reverse = args.iter().any(|a| a == "-r" || a == "--reverse");
-    let col = args.iter().find(|a| !a.starts_with('-'));
+    let col = args.iter().find(|a| !a.starts_with('-') && *a != "it");
+    if let Some(c) = col
+        && is_plain_text(&input)
+    {
+        return Err(plain_text_has_no(c, &input, "use sort-by with no column to sort the lines"));
+    }
     let mut rows = as_list(input)?;
     if let Some(c) = col {
         let names = column_names(&Value::List(rows.clone()));
-        if !names.contains(c) {
-            return Err(format!("no column '{c}' (columns: {})", names.join(", ")));
+        if !names.contains(c) && !rows.is_empty() {
+            return Err(no_column(c, &names));
         }
         let key = |v: &Value| {
             if let Value::Record(r) = v { field(r, c).cloned().unwrap_or(Value::Nothing) } else { Value::Nothing }
@@ -609,7 +691,7 @@ fn sort_by(args: &[String], input: Value) -> Res<Value> {
 
 fn take(name: &str, args: &[String], input: Value) -> Res<Value> {
     let n: Option<usize> = match args.first() {
-        Some(a) => Some(a.parse().map_err(|_| format!("not a number: {a}"))?),
+        Some(a) => Some(a.parse().map_err(|_| format!("not a number: {a}\nusage: {name} [n], e.g. {name} 5"))?),
         None => None,
     };
     let mut l = as_list(input)?;
@@ -629,18 +711,23 @@ fn get(v: &Value, path: &str) -> Res<Value> {
     for seg in path.split('.') {
         cur = match cur {
             Value::Record(r) => field(&r, seg).cloned().ok_or_else(|| {
-                format!(
-                    "no field '{seg}' (fields: {})",
-                    r.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")
-                )
+                let names: Vec<String> = r.iter().map(|(k, _)| k.clone()).collect();
+                no_column(seg, &names).replacen("column", "field", 1).replace("(columns:", "(fields:")
             })?,
             Value::List(l) => {
                 if let Ok(i) = seg.parse::<usize>() {
                     l.get(i).cloned().ok_or_else(|| format!("row {i} doesn't exist (there are {})", l.len()))?
                 } else {
                     let names = column_names(&Value::List(l.clone()));
+                    if l.is_empty() {
+                        // nothing matched earlier: no rows, so no values either
+                        return Ok(Value::List(l));
+                    }
+                    if names.is_empty() {
+                        return Err(format!("no column '{seg}': this is a plain list, so use a row number like get 0"));
+                    }
                     if !names.contains(&seg.to_string()) {
-                        return Err(format!("no column '{seg}' (columns: {})", names.join(", ")));
+                        return Err(no_column(seg, &names));
                     }
                     Value::List(
                         l.into_iter()
@@ -661,9 +748,13 @@ fn get(v: &Value, path: &str) -> Res<Value> {
 }
 
 fn math(args: &[String], input: Value) -> Res<Value> {
+    const USAGE: &str = "usage: math sum|avg|min|max   e.g. ls | get size | math sum";
     let op = args.first().map(String::as_str).unwrap_or("");
+    if op.is_empty() {
+        return Err(USAGE.into());
+    }
     if !matches!(op, "sum" | "avg" | "min" | "max") {
-        return Err("usage: math sum|avg|min|max   e.g. ls | get size | math sum".into());
+        return Err(unknown_word("operation", op, &["sum", "avg", "min", "max"], USAGE));
     }
     let items: Vec<Value> = as_list(input)?
         .into_iter()
@@ -734,7 +825,7 @@ fn count_by(args: &[String], input: Value) -> Res<Value> {
         }
         let first = c.split('.').next().unwrap_or(c);
         if !names.iter().any(|n| n == first) {
-            return Err(format!("no column '{c}' (columns: {})", names.join(", ")));
+            return Err(no_column(c, &names));
         }
     }
     // (value, count), in order of first appearance; the key is the value's JSON
@@ -1174,7 +1265,7 @@ fn each(sh: &mut Shell, args: &[String], input: Value) -> i32 {
     match each_run(sh, args, input) {
         Ok(status) => status,
         Err(e) => {
-            eprintln!("oxsh: each: {e}");
+            eprintln!("oxsh: each: {}", with_hint("each", e));
             1
         }
     }
@@ -1255,7 +1346,7 @@ fn check_placeholders(wanted: &[String], items: &[Value]) -> Res<()> {
             return Err(format!("no column '{w}': these are plain values, so use {{}} for each one"));
         }
         if !items.is_empty() && !names.iter().any(|n| n == first) {
-            return Err(format!("no column '{w}' (columns: {})", names.join(", ")));
+            return Err(no_column(w, &names));
         }
         // a path into nested data (`{user.name}`) must at least work for the first row
         if w.contains('.')

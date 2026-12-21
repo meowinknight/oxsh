@@ -37,7 +37,7 @@ oxsh: job 1 'sleep 100' has stopped (fg to resume)
 meow@arch ~/oxsh (main) [148] ❯ fg
 ```
 
-> **Status: early (0.3).** oxsh is young. It's fine for everyday interactive use, the table commands and small scripts. For important scripts, keep using `#!/bin/bash` for now (see [Differences from POSIX sh and bash](#differences-from-posix-sh-and-bash)).
+> **Status: early (0.4).** oxsh is young. It's fine for everyday interactive use, the table commands and small scripts. For important scripts, keep using `#!/bin/bash` for now (see [Differences from POSIX sh and bash](#differences-from-posix-sh-and-bash)).
 
 ---
 
@@ -55,6 +55,7 @@ meow@arch ~/oxsh (main) [148] ❯ fg
    - [History](#history)
    - [Key bindings](#key-bindings)
    - [Multi-line commands](#multi-line-commands)
+   - [Getting help](#getting-help)
 6. [Tables and data](#tables-and-data)
    - [Data commands](#data-commands)
    - [where: filtering rows](#where-filtering-rows)
@@ -111,7 +112,7 @@ oxsh takes **fish's usability** and **nushell's best idea**, tables you can filt
 - **Tables only where they help.** `ls | grep x`, `ls > files.txt` and every normal program keep working on text. Tables appear when you look at output on screen or pipe it into a data command.
 - **Familiar everything else.** `cd`, `&&`, `$(…)`, `for … do … done`: what you already know works. It even fixes the classic shell foot-gun: `$file` is always one argument, even with spaces in it, so you never need `"$file"` (see [Word splitting: the rules](#word-splitting-the-rules)).
 
-It's also meant as a readable example of how a shell works: about 8,000 lines of commented Rust where you can see every `fork`, `pipe`, `dup2`, `setpgid` and `tcsetpgrp` call. Nothing is hidden inside a library.
+It's also meant as a readable example of how a shell works: about 10,000 lines of commented Rust where you can see every `fork`, `pipe`, `dup2`, `setpgid` and `tcsetpgrp` call. Nothing is hidden inside a library.
 
 ---
 
@@ -307,7 +308,7 @@ Special characters in completed names (spaces, quotes, `$`, `*`, parentheses, �
 
 ### Key bindings
 
-Emacs/readline-style bindings, the same as bash, zsh and fish defaults:
+Emacs/readline-style bindings, the same as bash, zsh and fish defaults. `help keys` shows this list in the shell:
 
 | Key | Action |
 |---|---|
@@ -347,6 +348,35 @@ If what you typed isn't complete yet, such as an open quote, an `if` without `fi
 ```
 
 The whole thing is saved as **one** history entry. When you recall it, the line breaks show as a dim `↵`. Ctrl+C on a continuation line throws away the whole command.
+
+### Getting help
+
+oxsh explains itself, so you don't need this README to get going:
+
+| Type | You get |
+|---|---|
+| `help` | every command, grouped (Files, Programs, Tables: filter and shape, Text and files, Shell, Scripting), one line each |
+| `help where` | a page for one command: what it does, its usage, a few sentences in plain words, 2 to 5 examples with comments, and related commands. Every builtin and data command has one, and so do `if`, `for`, `while`, `case` and `function`. |
+| `help keys` | every keyboard shortcut of the line editor |
+| `help tables` | a one-minute crash course on tables: `where`, `sort-by`, `first`, `get`, `each` |
+| `help config` | where your config file is (and whether it exists yet), with examples of aliases, functions and a prompt |
+| `where --help` | the same page as `help where`, for every data command that isn't also a normal program. `ls --help`, `ps --help`, `du --help`, `uniq --help` and `last --help` still show the normal programs' help. |
+
+Pages are colored on a terminal and plain text anywhere else (`help where | less` works). Tab completes the word after `help`. A name `help` doesn't know gets a suggestion: `oxsh: help: no help for 'wher' - did you mean 'where'?`, and for a program like `git` it tells you to try `git --help` or `man git`.
+
+**Errors teach too.** A data command used the wrong way ends its message with where to read more, and typos get a "did you mean":
+
+```text
+oxsh: where: usage: where <column> <op> <value> ... (try: help where)
+oxsh: where: no column 'sise' - did you mean 'size'?
+oxsh: from: unknown format 'jsno' - did you mean 'json'?
+oxsh: math: unknown operation 'summ' - did you mean 'sum'?
+oxsh: where: no column 'size': the input is plain text (lines), not a table
+  use it for the whole line: where it > 1mb
+  to make it a table, use detect columns, from csv or from json first
+```
+
+**A one-time welcome.** The very first time you start oxsh interactively, it prints a five-line welcome with two commands to try (`ls | where size > 1mb`, `ps | sort-by mem -r | first 5`) and a pointer to `help`. It never shows again: a `welcomed` file is saved next to the history file (`~/.local/share/oxsh/welcomed`). Scripts and `oxsh -c` never show it, and if you already have a history from an older oxsh you won't see it either.
 
 ---
 
@@ -412,8 +442,9 @@ A single **record** (one row, e.g. `ls | first`) is shown as a two-column key/va
 | `detect columns` | turns column-aligned text into a table, using the first line's words as headers (the last column gets the rest of each line): `ps aux \| detect columns` |
 | `from json\|csv\|tsv\|lines` | parses text into data |
 | `to json [-r]\|csv\|tsv\|md\|text` | turns data into text. JSON is indented unless you use `-r`; `md` makes a Markdown table. |
+| *any of these* `--help` | the command's help page, the same as `help where` (except `ls`, `ps`, `du`, `uniq` and `last`, whose `--help` is the normal program's) |
 
-`help` lists all of them, and `type where` tells you a name is a data command.
+`help` lists all of them, `help where` (or `where --help`) shows a command's page with examples, `help tables` is a one-minute crash course, and `type where` tells you a name is a data command.
 
 **Text goes in too.** When a normal program's output is piped into a data command, each line becomes a row, so these work:
 
@@ -452,12 +483,15 @@ For a plain list (not a table), use `it` as the column: `lines | where it =~ err
 
 Inside `where`, the `>` and `<` right after the column name are **comparisons, not redirections**, so `where size > 1mb` needs no quotes. That's the only place oxsh treats them specially. A later `>` still redirects: `ls | where size > 1mb > big-files.txt`.
 
-If something's wrong you get a plain message, never a crash:
+If something's wrong you get a plain message, never a crash, and misspelled column names get a suggestion:
 
 ```text
-oxsh: where: no column 'sise' (use `columns` to list them; for plain lists use `it`)
+oxsh: where: no column 'sise' - did you mean 'size'?
+oxsh: where: no column 'xyz' (columns: name, type, size, modified)
 oxsh: where: can't compare filesize with 'big' (expected a size like 10kb or 2mb)
 ```
+
+`select`, `reject`, `sort-by`, `get`, `each` and `count-by` suggest column names the same way.
 
 ### each: a command for every row
 
@@ -478,7 +512,7 @@ ls | where name ends-with .png | each convert {name} {name}.jpg
 - **Pipes and redirections:** put the whole command in quotes, and each value is quoted for you: `ls | each 'wc -l {name} >> counts.txt'`. This works with or without quotes around the placeholders (`each 'echo "file: {name}"'`).
 - **Values are plain text:** sizes in bytes, dates as `2026-12-21 14:03:09`, durations in seconds.
 - The commands print as usual. `each` stops at Ctrl+C, and its status is 1 if any run failed.
-- Mistakes are caught before anything runs: `oxsh: each: no column 'nmae' (columns: name, type, size, modified)`.
+- Mistakes are caught before anything runs: `oxsh: each: no column 'nmae' - did you mean 'name'?`.
 
 ### Where the output goes
 
@@ -556,6 +590,10 @@ open data.csv | to json > data.json
 
 # turn any column-aligned output into a table
 ps aux | detect columns | sort-by %CPU -r | first 5 | select USER %CPU COMMAND
+
+# forgot how a command works? every one has a page with examples
+help sort-by
+count-by --help
 ```
 
 ---
@@ -893,7 +931,7 @@ An alias replaces the first word of a command. An alias may use its own name (`a
 
 ## Builtin commands
 
-Run `help` to list these, or `type name` to see what any name refers to.
+Run `help` to list these, `help name` for a page with examples (`help cd`, `help read`), or `type name` to see what any name refers to.
 
 | Builtin | Description |
 |---|---|
@@ -923,7 +961,7 @@ Run `help` to list these, or `type name` to see what any name refers to.
 | `kill [-SIG] pid\|%job…` | send a signal (default TERM); `kill -l` lists signals. Accepts `-9`, `-KILL`, `-SIGKILL`, `-s KILL`. |
 | `history [-c]` | list (or clear) the command history |
 | `true`, `false`, `:` | succeed, fail, succeed |
-| `help` | list builtins |
+| `help [name]` | with no name: every command, grouped. `help name`: what a builtin, data command or keyword (`if`, `for`, `while`, `case`, `function`) does, with examples. Topics: `help keys`, `help tables`, `help config`. |
 
 Things like `test`/`[`, `printf`, `sleep` and `seq` are the normal external programs from your system.
 
@@ -987,6 +1025,8 @@ oxsh_prompt() {
 }
 ```
 
+Run `help config` in oxsh to see where your config file is and whether it exists yet, with examples.
+
 Errors in the config file are printed but don't stop the shell from starting. Scripts (`oxsh file`, `oxsh -c`) **don't** read the config, so they behave the same on every machine.
 
 ---
@@ -1000,8 +1040,8 @@ Errors in the config file are printed but don't stop the shell from starting. Sc
 | `PWD`, `OLDPWD` | set by `cd`; `cd -` |
 | `USER` | the default prompt |
 | `XDG_CONFIG_HOME` | config location (default `~/.config`) |
-| `XDG_DATA_HOME` | history location (default `~/.local/share`) |
-| `OXSH_HISTFILE` | overrides the history file path |
+| `XDG_DATA_HOME` | history location (default `~/.local/share`); the one-time welcome's `welcomed` marker lives next to the history |
+| `OXSH_HISTFILE` | overrides the history file path (the `welcomed` marker goes in the same folder) |
 | `SHLVL` | incremented on startup |
 | `OXSH_VERSION` | set by oxsh to its version |
 
@@ -1054,7 +1094,7 @@ Not implemented (yet). Pull requests welcome:
 
 ## How it works (architecture)
 
-oxsh is one binary built from these modules, about 8,000 lines including tests:
+oxsh is one binary built from these modules, about 10,000 lines including tests:
 
 ```text
 src/
@@ -1071,6 +1111,7 @@ src/
 ├── jobs.rs         the job table, waiting, fg/bg, stop and termination reporting
 ├── data.rs         tables: values, ls/ps/open, where/sort-by/get/…, JSON and CSV, table drawing
 ├── builtins.rs     cd, export, read, kill, jobs, … (everything in the builtin table)
+├── help.rs         every help page and topic, the grouped overview, the one-time welcome
 ├── editor.rs       the line editor: raw mode, key decoding, redraw, history search, completion menu
 ├── interactive.rs  highlighting, completion and autosuggestion logic; the prompt
 └── history.rs      the history file
@@ -1130,13 +1171,13 @@ cargo run -- -c 'echo hi'   # run a command with it
 ```
 
 **Tests:**
-- **Unit tests** live next to the code: the parser (structure and syntax errors), glob matching, arithmetic precedence and errors, expansion rules (including a real forked `$(…)`), signal names, edit distance, history encoding, highlighting (the colored output must strip back to exactly the input), completion, and echo escapes.
-- **End-to-end tests** in `tests/scripts.rs` run the compiled `oxsh` binary with `-c` and check stdout, stderr and exit status. They cover quoting, variables, pipelines, `SIGPIPE`, every control structure, functions, recursion, here-documents, redirection order, globbing in a temp directory, background jobs, and error messages.
+- **Unit tests** live next to the code: the parser (structure and syntax errors), glob matching, arithmetic precedence and errors, expansion rules (including a real forked `$(…)`), signal names, edit distance, history encoding, highlighting (the colored output must strip back to exactly the input), completion, echo escapes, "did you mean" matching, and the help pages (every builtin, data command and keyword has one, every example parses, the welcome shows only once).
+- **End-to-end tests** in `tests/scripts.rs` run the compiled `oxsh` binary with `-c` and check stdout, stderr and exit status. They cover quoting, variables, pipelines, `SIGPIPE`, every control structure, functions, recursion, here-documents, redirection order, globbing in a temp directory, background jobs, data commands, `help` and `--help`, and error messages (including their "did you mean" hints).
 - **Interactive behavior** (line editor, job control, Ctrl+Z/fg) was checked by driving oxsh in a pseudo-terminal and rendering the screen with a terminal emulator library. That harness isn't in the repo yet.
 
 CI (GitHub Actions, `.github/workflows/ci.yml`) runs build, tests and clippy on every push.
 
-**Adding a builtin:** add a `(name, description)` entry to `BUILTINS` in `shell.rs` (this makes it highlight, complete and show in `help`), then a match arm in `builtins::run` that calls your function. Write output with `out()` / `err()`, not `print!`, so redirections and error handling work.
+**Adding a builtin:** add a `(name, description)` entry to `BUILTINS` in `shell.rs` (this makes it highlight and complete), then a match arm in `builtins::run` that calls your function. Write output with `out()` / `err()`, not `print!`, so redirections and error handling work. Then give it a help page in `help.rs`: an entry in `ENTRIES` (summary, usage, a few sentences, 2 to 5 examples, see also) and a line in `GROUPS` for the `help` overview. A unit test fails if a builtin or data command has no page, if an example doesn't parse, or if a "see also" points nowhere.
 
 ---
 
