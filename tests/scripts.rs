@@ -324,3 +324,111 @@ fn ps_lists_this_process() {
     let o = run("ps | where pid == $$ | get name");
     assert_eq!(o.stdout, "oxsh\n", "{}", o.stderr);
 }
+
+#[test]
+fn each_runs_a_command_per_row() {
+    let d = tempdir("each");
+    std::fs::write(d.join("people.csv"), "name,age\nann,31\nbob,45\n").unwrap();
+    for name in ["it's here.txt", "x; touch pwned", "$HOME.txt", "plain.txt"] {
+        std::fs::write(d.join(name), "").unwrap();
+    }
+    let ox = |s: &str| oxsh_in(&d, s, "");
+    assert_eq!(ox("open people.csv | each echo {name} is {age}").stdout, "ann is 31\nbob is 45\n");
+    assert_eq!(ox("open people.csv | get name | each echo hi {}").stdout, "hi ann\nhi bob\n");
+    // one quoted argument is shell code, with the values quoted
+    assert_eq!(ox("open people.csv | each 'echo {name} | tr a-z A-Z'").stdout, "ANN\nBOB\n");
+    // odd file names stay one argument and never run as code
+    let o = ox("ls | where name ends-with .txt | each printf '<%s>\\n' {name}");
+    assert_eq!(o.stdout, "<$HOME.txt>\n<it's here.txt>\n<plain.txt>\n", "{}", o.stderr);
+    let o = ox("ls | where name =~ touch | each 'echo {name}'");
+    assert_eq!(o.stdout, "x; touch pwned\n", "{}", o.stderr);
+    assert!(!d.join("pwned").exists());
+    // the files can be acted on
+    assert_eq!(ox("ls | where name =~ \"'\" | each rm {name}; ls | length").stdout, "4\n");
+    // status: 1 if any run failed
+    assert_eq!(ox("open people.csv | each test {name} = ann; echo $?").stdout, "1\n");
+    assert_eq!(ox("open people.csv | each test {age} -gt 1; echo $?").stdout, "0\n");
+    // in the shell process too (no pipe), with input from a file
+    assert_eq!(ox("printf 'a\\nb\\n' > l.txt; each echo [{}] < l.txt").stdout, "[a]\n[b]\n");
+    // mistakes are caught before anything runs
+    let o = ox("open people.csv | each echo {nmae}");
+    assert!(o.stderr.contains("no column 'nmae' (columns: name, age)"), "{}", o.stderr);
+    assert_eq!(o.stdout, "");
+    let o = ox("open people.csv | each echo hi");
+    assert!(o.stderr.contains("no {column}"), "{}", o.stderr);
+    // a path into nested data that doesn't exist is caught too
+    let o = ox("open people.csv | each echo {name.first}");
+    assert!(o.stderr.contains("can't find {name.first}"), "{}", o.stderr);
+    assert_eq!(o.stdout, "");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn each_quotes_values_inside_quotes_too() {
+    let d = tempdir("each-quotes");
+    for name in ["a$(touch pwned1)b", "c`touch pwned2`d", "e'f\"g"] {
+        std::fs::write(d.join(name), "").unwrap();
+    }
+    let ox = |s: &str| oxsh_in(&d, s, "");
+    let want = "<a$(touch pwned1)b>\n<c`touch pwned2`d>\n<e'f\"g>\n";
+    // placeholders inside "…", inside '…', and inside "$(…)"
+    let o = ox(r#"ls | each 'echo "<{name}>"'"#);
+    assert_eq!(o.stdout, want, "{}", o.stderr);
+    let o = ox(r#"ls | each "echo '<{name}>'""#);
+    assert_eq!(o.stdout, want, "{}", o.stderr);
+    let o = ox(r#"ls | each 'echo "$(printf "<%s>" {name})"'"#);
+    assert_eq!(o.stdout, want, "{}", o.stderr);
+    assert!(!d.join("pwned1").exists() && !d.join("pwned2").exists());
+    // a whole row is plain JSON, without the internal type tags
+    let o = ox("ls | first | select name size | each echo {}");
+    assert_eq!(o.stdout, "{\"name\":\"a$(touch pwned1)b\",\"size\":0}\n", "{}", o.stderr);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn count_by_counts() {
+    let d = tempdir("countby");
+    std::fs::write(d.join("people.csv"), "name,city\nann,Oslo\nbob,Paris\ncat,Oslo\ndan,Rome\n").unwrap();
+    let ox = |s: &str| oxsh_in(&d, s, "");
+    assert_eq!(ox("open people.csv | count-by city").stdout, "city   count\nOslo   2\nParis  1\nRome   1\n");
+    assert_eq!(ox("printf 'b\\na\\nb\\n' | count-by | get value").stdout, "b\na\n");
+    assert_eq!(ox("open people.csv | count-by city | first | get count").stdout, "2\n");
+    let o = ox("open people.csv | count-by town");
+    assert!(o.stderr.contains("no column 'town'"), "{}", o.stderr);
+    // counting a column called count doesn't give two columns with the same name
+    assert_eq!(ox("open people.csv | count-by city | count-by count | columns").stdout, "count\nrows\n");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn du_sizes() {
+    let d = tempdir("du");
+    std::fs::create_dir_all(d.join("dir/sub")).unwrap();
+    std::fs::write(d.join("dir/sub/a"), vec![0u8; 3000]).unwrap();
+    std::fs::write(d.join("dir/b"), vec![0u8; 500]).unwrap();
+    std::fs::write(d.join(".hidden"), vec![0u8; 7]).unwrap();
+    let ox = |s: &str| oxsh_in(&d, s, "");
+    // with no paths: every entry here, hidden ones too
+    assert_eq!(ox("du | to csv").stdout, "name,size\n.hidden,7\ndir,3500\n");
+    assert_eq!(ox("du dir dir/b | get size").stdout, "3500\n500\n");
+    assert_eq!(ox("du | where size > 1kb | get name").stdout, "dir\n");
+    let o = ox("du nope dir | get name");
+    assert_eq!(o.stdout, "dir\n");
+    assert!(o.stderr.contains("nope: no such file or directory"), "{}", o.stderr);
+    // options mean the normal du
+    assert!(ox("du -s dir | to text").stdout.contains("dir"));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn sys_and_ps_columns() {
+    assert_eq!(run("sys | get kernel | describe").stdout, "string (1 lines)\n");
+    assert_eq!(run("sys | get uptime | describe").stdout, "duration\n");
+    assert_eq!(run("sys | where uptime > 0s | length").stdout, "1\n");
+    // durations can be written the way tables show them
+    assert_eq!(run("sys | where uptime > '0m 1s' | length").stdout, "1\n");
+    assert_eq!(run("sys | where uptime > 1h1000d | length").stdout, "0\n");
+    assert_eq!(run("ps | where pid == $$ | get 0.cpu | describe").stdout, "float\n");
+    assert_eq!(run("ps | where pid == $$ | get 0.time | describe").stdout, "duration\n");
+    assert_eq!(run("ps | where pid == $$ | where time < 1hr | length").stdout, "1\n");
+}

@@ -7,6 +7,7 @@
 
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub type Pid = i32;
 
@@ -76,6 +77,7 @@ unsafe extern "C" {
     fn access(path: *const c_char, mode: c_int) -> c_int;
     fn geteuid() -> u32;
     fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: c_int) -> c_int;
+    fn sysconf(name: c_int) -> i64;
 }
 
 // ---------------------------------------------------------------- constants
@@ -277,6 +279,45 @@ pub fn ignore_signal(sig: i32) {
 
 pub fn default_signal(sig: i32) {
     unsafe { signal(sig, SIG_DFL) };
+}
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+static CATCHING: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_sig: c_int) {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+/// Notes Ctrl+C instead of ignoring it, so a slow command running inside the
+/// interactive shell (like `du /`) can stop early. Check with [`interrupted`].
+/// Returns false if already catching (e.g. `du` run by `each`): then only the outer
+/// caller, the one that got true, calls [`stop_catching_interrupts`].
+pub fn catch_interrupts() -> bool {
+    if CATCHING.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    INTERRUPTED.store(false, Ordering::Relaxed);
+    // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+    unsafe { signal(SIGINT, on_interrupt as extern "C" fn(c_int) as usize) };
+    true
+}
+
+/// Goes back to ignoring Ctrl+C, as an interactive shell does.
+pub fn stop_catching_interrupts() {
+    ignore_signal(SIGINT);
+    CATCHING.store(false, Ordering::Relaxed);
+}
+
+/// Whether Ctrl+C was pressed since [`catch_interrupts`].
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
+}
+
+/// Clock ticks per second, the unit of CPU times in `/proc/[pid]/stat`.
+pub fn clock_ticks() -> u64 {
+    const SC_CLK_TCK: c_int = 2;
+    let t = unsafe { sysconf(SC_CLK_TCK) };
+    if t > 0 { t as u64 } else { 100 }
 }
 
 /// Restores the default action for the signals an interactive shell ignores, plus

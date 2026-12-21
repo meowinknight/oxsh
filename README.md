@@ -5,7 +5,7 @@
 oxsh is an interactive shell written in Rust. It brings together the two things modern shells do best:
 
 - **Usability, like [fish](https://fishshell.com/).** It's nice to use from the first minute with no setup: syntax highlighting as you type, grey autosuggestions from your history, Tab completion, a git-aware prompt, readable errors and "did you mean" hints.
-- **Data, like [nushell](https://www.nushell.sh/).** `ls`, `ps` and `open file.json` give you real tables that you filter and sort with plain words: `ls | where size > 10mb | sort-by modified`. File sizes are sizes and dates are dates, and the output is drawn as clean tables.
+- **Data, like [nushell](https://www.nushell.sh/).** `ls`, `ps`, `du`, `sys` and `open file.json` give you real tables that you filter and sort with plain words: `ls | where size > 10mb | sort-by modified`. File sizes are sizes, dates are dates and durations are durations, and the output is drawn as clean tables.
 - **Without nushell's learning curve.** There are no closures, type annotations or new language to learn. Commands you already know (`cd`, `grep`, `git`, `$(…)`, `&&`, `for … do … done`) work the way you expect, and normal programs still get normal text, so `ls | grep` and copy-pasted commands from the internet just work.
 - **No dependencies at all.** The line editor, glob matcher, arithmetic evaluator, job control and every system call binding are written from scratch on top of Rust's standard library. `Cargo.toml` has an empty `[dependencies]` section.
 
@@ -37,7 +37,7 @@ oxsh: job 1 'sleep 100' has stopped (fg to resume)
 meow@arch ~/oxsh (main) [148] ❯ fg
 ```
 
-> **Status: early (0.1).** oxsh is young. It's fine for everyday interactive use, the table commands and small scripts. For important scripts, keep using `#!/bin/bash` for now (see [Differences from POSIX sh and bash](#differences-from-posix-sh-and-bash)).
+> **Status: early (0.3).** oxsh is young. It's fine for everyday interactive use, the table commands and small scripts. For important scripts, keep using `#!/bin/bash` for now (see [Differences from POSIX sh and bash](#differences-from-posix-sh-and-bash)).
 
 ---
 
@@ -58,6 +58,7 @@ meow@arch ~/oxsh (main) [148] ❯ fg
 6. [Tables and data](#tables-and-data)
    - [Data commands](#data-commands)
    - [where: filtering rows](#where-filtering-rows)
+   - [each: a command for every row](#each-a-command-for-every-row)
    - [Where the output goes](#where-the-output-goes)
    - [When ls is a table and when it is the normal ls](#when-ls-is-a-table-and-when-it-is-the-normal-ls)
    - [Recipes](#recipes)
@@ -351,7 +352,7 @@ The whole thing is saved as **one** history entry. When you recall it, the line 
 
 ## Tables and data
 
-Some commands produce **data** instead of text: lists, records and tables with typed values. The types are text, numbers, file sizes, dates and true/false. Other commands filter, sort and reshape that data. You chain them with `|`, just like normal commands:
+Some commands produce **data** instead of text: lists, records and tables with typed values. The types are text, numbers, file sizes, dates, durations and true/false. Other commands filter, sort and reshape that data. You chain them with `|`, just like normal commands:
 
 ```sh
 ls                                        # a table of files
@@ -361,6 +362,10 @@ ls | where name =~ .rs | get name         # just the names of .rs files
 ps | where mem > 200mb | sort-by mem -r   # memory hogs
 open data.json | get users.0.name         # dig into a JSON file
 open sales.csv | where amount > 100 | to json > big-sales.json
+ps | count-by user                        # how many processes each user runs
+du | sort-by size -r                      # what takes the space here
+ls | where name ends-with .bak | each rm {name}   # run a command for every row
+sys                                       # os, uptime, memory, load
 ```
 
 In a terminal, data is drawn as a table:
@@ -384,8 +389,10 @@ A single **record** (one row, e.g. `ls | first`) is shown as a two-column key/va
 | Command | What it does |
 |---|---|
 | `ls [-a] [-l] [-t] [-S] [-r] [-d] [paths…]` | files as a table: name, type, size, modified. `-l` adds mode, user, group (and target for symlinks). `-a` shows hidden files, `-t` sorts by time, `-S` by size, `-r` reverses. |
-| `ps` | processes: pid, ppid, name, status, user, mem, command (read from `/proc`) |
+| `ps` | processes: pid, ppid, name, status, user, cpu, mem, time, command (read from `/proc`). `cpu` is the percent of one CPU used right now (measured over 0.2 seconds), `time` the CPU time used so far. |
 | `open file [--raw]` | reads a file: `.json`, `.csv` and `.tsv` become data, anything else is text. `--raw` always gives text. |
+| `sys` | facts about this machine as a record: host, os, kernel, uptime, cpus, load (1-minute average), memory, memory_used, memory_free, and swap, swap_used if you have swap. Anything that can't be read is left out. |
+| `du [paths…]` | disk usage: name and size, where the size of a folder is the total length of all files inside it (symlinks aren't followed, hard-linked files count once). With no paths, every entry of the current folder, hidden ones too. Unreadable folders are skipped, with a note saying how many. |
 | `where <column> <op> <value>` | keeps the rows that match ([details below](#where-filtering-rows)) |
 | `select col…` | keeps only these columns, in this order |
 | `reject col…` | drops these columns |
@@ -396,9 +403,11 @@ A single **record** (one row, e.g. `ls | first`) is shown as a two-column key/va
 | `get path` | `get name` → the name column as a list; `get 0` → the first row; `get users.0.email` → digs into nested data |
 | `length` | the number of rows (or of lines, for text) |
 | `uniq` | removes duplicate rows |
+| `count-by [col]` | each distinct value of a column and how many rows had it, most common first: `ps \| count-by user`. Without a column it counts the values of a plain list, or the lines of text: `cat log \| count-by`. |
+| `each command` | runs a command once for every row, with `{col}` replaced by that row's value ([details below](#each-a-command-for-every-row)) |
 | `columns` | the column names |
 | `describe` | what kind of data it is: `table<name: string, size: filesize> (9 rows)` |
-| `math sum\|avg\|min\|max` | over a list of numbers or sizes: `ls \| get size \| math sum` |
+| `math sum\|avg\|min\|max` | over a list of numbers, sizes or durations: `ls \| get size \| math sum` |
 | `lines` | splits text into a list of lines |
 | `detect columns` | turns column-aligned text into a table, using the first line's words as headers (the last column gets the rest of each line): `ps aux \| detect columns` |
 | `from json\|csv\|tsv\|lines` | parses text into data |
@@ -434,6 +443,7 @@ The value is read **as the same kind of thing as the column**, so you can write 
 |---|---|---|
 | size | `500`, `10kb`, `1.5mb`, `2gb`, `4gib` (kb = 1000 bytes, kib = 1024) | `where size > 100mb` |
 | date | an **age**: `30s`, `10min`, `2hr`, `3day`, `1wk`, `6month`, `1yr`, or a date: `2026-01-31`, `2026-01-31 14:00` | `where modified < 1day` (changed in the last day), `where modified > 1yr` (older than a year) |
+| duration | `45s`, `10min`, `2hr`, `3day`, `1wk`, combinations like `1h30m` or `"3m 20s"` (the way tables show them), or a number of seconds | `where time > 1min`, `sys \| where uptime > 1day` |
 | number | `42`, `-3`, `2.5` | `where pid == 1` |
 | text | anything | `where name =~ .rs`, `where status == running` |
 | true/false | `true`, `false` | `where enabled == true` |
@@ -449,6 +459,27 @@ oxsh: where: no column 'sise' (use `columns` to list them; for plain lists use `
 oxsh: where: can't compare filesize with 'big' (expected a size like 10kb or 2mb)
 ```
 
+### each: a command for every row
+
+```text
+each <command with {column} placeholders>
+```
+
+`each` runs a normal command once per row. `{name}` is replaced by the row's `name`, and `{}` by the whole item, which is what you want for plain lists:
+
+```sh
+ls | where size > 1gb | each rm {name}
+open people.csv | each echo {name} is {age}
+ls | get name | each echo found {}
+ls | where name ends-with .png | each convert {name} {name}.jpg
+```
+
+- **Odd names are safe.** Each value goes into the command as exactly one argument, so file names with spaces, quotes, `;` or `$` can't break the command or run anything. One thing to know: a value that starts with `-` still looks like an option to the program, so for files you don't know write `each rm -- {name}`.
+- **Pipes and redirections:** put the whole command in quotes, and each value is quoted for you: `ls | each 'wc -l {name} >> counts.txt'`. This works with or without quotes around the placeholders (`each 'echo "file: {name}"'`).
+- **Values are plain text:** sizes in bytes, dates as `2026-12-21 14:03:09`, durations in seconds.
+- The commands print as usual. `each` stops at Ctrl+C, and its status is 1 if any run failed.
+- Mistakes are caught before anything runs: `oxsh: each: no column 'nmae' (columns: name, type, size, modified)`.
+
 ### Where the output goes
 
 A data command looks at where its output is going:
@@ -456,8 +487,8 @@ A data command looks at where its output is going:
 | Output goes to | You get |
 |---|---|
 | another data command (`ls \| where …`) | the data itself, with types intact |
-| a terminal | a table |
-| anything else: a file, a normal program, `$(…)` | **plain text**: one value per line for lists, aligned columns with a header for tables, sizes in bytes, dates as `2026-12-21 14:03:09` |
+| a terminal | a table (sizes like `4.2 kB`, dates like `3 hours ago`, durations like `3m 20s`) |
+| anything else: a file, a normal program, `$(…)` | **plain text**: one value per line for lists, aligned columns with a header for tables, sizes in bytes, dates as `2026-12-21 14:03:09`, durations in seconds |
 
 So you can always hand results to normal tools:
 
@@ -472,10 +503,10 @@ Use `to json`, `to csv` or `to md` when you want a specific format.
 
 ### When ls is a table and when it is the normal ls
 
-`ls`, `ps`, `uniq` and `last` are also normal programs, and lots of habits and scripts depend on them. oxsh picks the version you obviously want:
+`ls`, `ps`, `du`, `uniq` and `last` are also normal programs, and lots of habits and scripts depend on them. oxsh picks the version you obviously want:
 
-- **`ls` and `ps` give tables** when their output goes to the terminal or into another data command, and their options are ones the table version understands (`ls -l -a -t -S -r -d`, any combination; `ps` with no options).
-- **Otherwise they're the normal programs:** `ls | grep foo`, `ls | wc -l`, `ls > files.txt`, `ls -1`, `ls --color`, `ps aux`.
+- **`ls`, `ps` and `du` give tables** when their output goes to the terminal or into another data command, and their options are ones the table version understands (`ls -l -a -t -S -r -d`, any combination; `ps` with no options; `du` with paths but no options).
+- **Otherwise they're the normal programs:** `ls | grep foo`, `ls | wc -l`, `ls > files.txt`, `ls -1`, `ls --color`, `ps aux`, `du -sh *`.
 - **`uniq` and `last`** are the data versions only when data is piped into them (`ls | last 3`). `sort file | uniq` is the normal `uniq`, and `last` alone is the login history.
 - **`^name` always runs the normal program**, like in nushell: `^ls`, `^ps -ef`. It also skips functions and aliases with that name.
 - A function or alias with the same name always wins.
@@ -495,8 +526,25 @@ ls | where name ends-with .log | get size | math sum
 # folders only, newest first
 ls -t | where type == dir
 
-# who is using memory
+# who is using memory, and who is using the CPU right now
 ps | sort-by mem -r | first 5 | select name mem
+ps | sort-by cpu -r | first 5 | select name cpu time
+
+# how many processes each user runs
+ps | count-by user
+
+# the biggest folders here, and the 5 biggest in your home
+du | sort-by size -r
+du ~/* | sort-by size -r | first 5
+
+# delete old logs, one rm per file
+ls | where name ends-with .log | where modified > 1wk | each rm {name}
+
+# the most common lines in a log
+cat app.log | count-by | first 10
+
+# is this machine short on memory?
+sys | select memory memory_free load uptime
 
 # zombie processes
 ps | where status == zombie
@@ -1062,7 +1110,7 @@ tests/
 
 ### How data travels through a pipeline
 
-Every stage of a pipeline is its own process, so tables can't just be handed from one command to the next in memory. Before forking, the shell looks at the whole pipeline and decides which stages run as data commands. Each child is told whether the **next** stage is one. A data command whose output feeds another data command writes a small marker (an ASCII record separator plus `OXSH-DATA`) followed by JSON, where file sizes and dates are kept as tagged values so they survive the trip. The receiving command sees the marker and parses the data back. Anything without the marker is treated as text. A data command whose output goes anywhere else renders a table for a terminal, or plain text otherwise. The JSON parser and writer, the CSV parser and the table renderer are all in `data.rs`, with no libraries.
+Every stage of a pipeline is its own process, so tables can't just be handed from one command to the next in memory. Before forking, the shell looks at the whole pipeline and decides which stages run as data commands. Each child is told whether the **next** stage is one. A data command whose output feeds another data command writes a small marker (an ASCII record separator plus `OXSH-DATA`) followed by JSON, where file sizes, dates and durations are kept as tagged values so they survive the trip. The receiving command sees the marker and parses the data back. Anything without the marker is treated as text. A data command whose output goes anywhere else renders a table for a terminal, or plain text otherwise. The JSON parser and writer, the CSV parser and the table renderer are all in `data.rs`, with no libraries.
 
 ### Why no dependencies?
 
@@ -1096,7 +1144,7 @@ CI (GitHub Actions, `.github/workflows/ci.yml`) runs build, tests and clippy on 
 
 Roughly in order:
 
-- [ ] More data commands: `group-by`, `insert`/`update` columns, `each` with a simple template, `sys`, `du`
+- [ ] More data commands: `group-by`, `insert`/`update` columns
 - [ ] `ls` and `ps` columns configurable in the config file
 - [ ] `set -e` / `-u` / `-x` / `pipefail`
 - [ ] The rest of POSIX parameter expansion (`${x#pat}`, `${x%pat}`, `${x:=y}`, `${x:?}`, `${x:+y}`), plus `${x/a/b}`
@@ -1122,7 +1170,7 @@ Roughly in order:
 
 **Why is it called oxsh?** Rust → oxide → ox + sh.
 
-**Is it safe to use as my login shell?** It's version 0.1. Use it as your terminal's shell first (see [above](#using-oxsh-as-your-login-shell)), and keep bash around.
+**Is it safe to use as my login shell?** It's version 0.3. Use it as your terminal's shell first (see [above](#using-oxsh-as-your-login-shell)), and keep bash around.
 
 ---
 

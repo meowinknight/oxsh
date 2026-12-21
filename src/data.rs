@@ -35,6 +35,8 @@ pub enum Value {
     Size(u64),
     /// Seconds since the Unix epoch, shown as "3 hours ago".
     Date(i64),
+    /// A length of time in seconds, shown as "3m 20s".
+    Duration(i64),
     Str(String),
     List(Vec<Value>),
     Record(Vec<(String, Value)>),
@@ -46,6 +48,8 @@ pub const DATA_COMMANDS: &[(&str, &str)] = &[
     ("ls", "list files as a table (^ls runs the normal ls)"),
     ("ps", "list processes as a table (^ps runs the normal ps)"),
     ("open", "read a file: .json/.csv/.tsv become tables, anything else text"),
+    ("sys", "facts about this machine: os, kernel, uptime, cpus, load, memory"),
+    ("du", "disk usage as a table: du, du ~/Downloads (^du runs the normal du)"),
     ("where", "keep rows that match: where size > 1mb, where name =~ .rs"),
     ("select", "keep only these columns: select name size"),
     ("reject", "drop these columns"),
@@ -57,6 +61,8 @@ pub const DATA_COMMANDS: &[(&str, &str)] = &[
     ("get", "one column as a list, or one field: get name, get 0.name"),
     ("length", "count rows (or lines of text)"),
     ("uniq", "remove duplicates (^uniq for the normal one)"),
+    ("count-by", "count the rows per value of a column: ps | count-by user"),
+    ("each", "run a command for every row: each rm {name}, each echo {}"),
     ("columns", "list the column names"),
     ("describe", "show what kind of data this is"),
     ("math", "math sum|avg|min|max over a list of numbers or sizes"),
@@ -72,15 +78,16 @@ pub fn is_data_command(name: &str) -> bool {
 
 /// Commands that produce data from nothing (they don't read their input).
 pub fn is_source(name: &str) -> bool {
-    matches!(name, "ls" | "ps" | "open")
+    matches!(name, "ls" | "ps" | "open" | "sys" | "du")
 }
 
-/// Whether the data version of `ls`/`ps` understands these arguments. If not, the
+/// Whether the data version of `ls`/`ps`/`du` understands these arguments. If not, the
 /// normal program runs instead (so `ls --color=never -1` still works as usual).
 pub fn args_supported(name: &str, args: &[String]) -> bool {
     match name {
         "ls" => args.iter().all(|a| a == "-" || !a.starts_with('-') || a[1..].chars().all(|c| "alhtrSAd".contains(c))),
         "ps" => args.is_empty(),
+        "du" => args.iter().all(|a| !a.starts_with('-')),
         _ => true,
     }
 }
@@ -132,14 +139,23 @@ pub fn run(sh: &mut Shell, argv: &[String], has_input: bool) -> i32 {
             }
         }
     };
-    match exec(name, &argv[1..], input) {
+    if name == "each" {
+        return each(sh, &argv[1..], input);
+    }
+    // Ctrl+C reaches the interactive shell itself while a command like `du /` runs in it
+    let catch = sh.interactive && sys::catch_interrupts();
+    let result = exec(name, &argv[1..], input);
+    if catch {
+        sys::stop_catching_interrupts();
+    }
+    match result {
         Ok(v) => {
             emit(&v, sh.data_out);
             0
         }
         Err(e) => {
             eprintln!("oxsh: {name}: {e}");
-            1
+            if catch && sys::interrupted() { 130 } else { 1 }
         }
     }
 }
@@ -180,6 +196,9 @@ fn exec(name: &str, args: &[String], input: Value) -> Res<Value> {
         "ls" => ls(args),
         "ps" => ps(),
         "open" => open(args),
+        "sys" => Ok(sys_info()),
+        "du" => du(args),
+        "count-by" => count_by(args, input),
         "where" => where_(args, input),
         "select" => select(args, input, true),
         "reject" => select(args, input, false),
@@ -312,6 +331,7 @@ fn type_name(v: &Value) -> &'static str {
         Value::Float(_) => "float",
         Value::Size(_) => "filesize",
         Value::Date(_) => "date",
+        Value::Duration(_) => "duration",
         Value::Str(_) => "string",
         Value::List(l) if !l.is_empty() && l.iter().all(|x| matches!(x, Value::Record(_))) => "table",
         Value::List(_) => "list",
@@ -418,6 +438,10 @@ fn compare(v: &Value, op: &str, lit: &str, now: i64) -> Res<bool> {
                 return Err(bad("an age like 2day or 3hr, or a date like 2024-01-31"));
             }
         }
+        Value::Duration(d) => {
+            let want = parse_duration(lit).or_else(|| lit.trim().parse().ok());
+            d.cmp(&want.ok_or_else(|| bad("a duration like 30s, 5min, 2hr or 3day"))?)
+        }
         Value::Bool(b) => b.cmp(&match lit {
             "true" => true,
             "false" => false,
@@ -462,7 +486,27 @@ pub fn parse_size(s: &str) -> Option<u64> {
 
 /// `30s`, `5min`, `2hr`, `3day`, `1wk`, `6month`, `1yr` → seconds.
 pub fn parse_duration(s: &str) -> Option<i64> {
+    // several parts add up, the way tables show durations: `3m 20s`, `1h30m`
     let s = s.trim().to_ascii_lowercase();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (i, c) in s.char_indices().skip(1) {
+        let prev = s[..i].chars().next_back().unwrap_or(' ');
+        if (c.is_ascii_digit() || c == '.') && !(prev.is_ascii_digit() || prev == '.') {
+            parts.push(&s[start..i]);
+            start = i;
+        }
+    }
+    parts.push(&s[start..]);
+    if parts.len() > 1 {
+        return parts.iter().map(|p| parse_one_duration(p)).sum();
+    }
+    parse_one_duration(&s)
+}
+
+/// One number and unit: `30s`, `2.5hr`.
+fn parse_one_duration(s: &str) -> Option<i64> {
+    let s = s.trim();
     let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
     let (num, unit) = s.split_at(split);
     let n: f64 = num.parse().ok()?;
@@ -531,6 +575,7 @@ pub fn cmp_values(a: &Value, b: &Value) -> Ordering {
         (Float(x), Int(y)) => x.partial_cmp(&(*y as f64)).unwrap_or(Ordering::Equal),
         (Size(x), Size(y)) => x.cmp(y),
         (Date(x), Date(y)) => x.cmp(y),
+        (Duration(x), Duration(y)) => x.cmp(y),
         (Bool(x), Bool(y)) => x.cmp(y),
         (Str(x), Str(y)) => x.to_lowercase().cmp(&y.to_lowercase()).then_with(|| x.cmp(y)),
         (Nothing, Nothing) => Ordering::Equal,
@@ -629,7 +674,7 @@ fn math(args: &[String], input: Value) -> Res<Value> {
                 .map(Value::Int)
                 .or_else(|_| s.trim().parse::<f64>().map(Value::Float))
                 .map_err(|_| format!("not a number: '{s}'")),
-            Value::Int(_) | Value::Float(_) | Value::Size(_) => Ok(v),
+            Value::Int(_) | Value::Float(_) | Value::Size(_) | Value::Duration(_) => Ok(v),
             Value::Record(_) => {
                 Err("math needs a list of numbers; pick a column first, e.g. get size | math sum".to_string())
             }
@@ -647,15 +692,20 @@ fn math(args: &[String], input: Value) -> Res<Value> {
     let n = items.len() as f64;
     let all_sizes = items.iter().all(|v| matches!(v, Value::Size(_)));
     let all_ints = items.iter().all(|v| matches!(v, Value::Int(_)));
+    let all_durations = items.iter().all(|v| matches!(v, Value::Duration(_)));
     let total: f64 = items
         .iter()
         .map(|v| match v {
             Value::Int(i) => *i as f64,
             Value::Float(f) => *f,
             Value::Size(s) => *s as f64,
+            Value::Duration(d) => *d as f64,
             _ => 0.0,
         })
         .sum();
+    if all_durations {
+        return Ok(Value::Duration(if op == "sum" { total as i64 } else { (total / n).round() as i64 }));
+    }
     Ok(match (op, all_sizes, all_ints) {
         ("sum", true, _) => Value::Size(total as u64),
         ("avg", true, _) => Value::Size((total / n) as u64),
@@ -663,6 +713,57 @@ fn math(args: &[String], input: Value) -> Res<Value> {
         ("sum", _, _) => Value::Float(total),
         _ => Value::Float(total / n),
     })
+}
+
+/// `count-by [column]`: each distinct value of a column (or of a plain list) and how
+/// many rows had it, most common first.
+fn count_by(args: &[String], input: Value) -> Res<Value> {
+    let col = match args {
+        [] => None,
+        [c] if c == "it" => None,
+        [c] => Some(c.as_str()),
+        _ => return Err("usage: count-by [column]   e.g. ps | count-by user, or cat log | count-by".into()),
+    };
+    let rows = as_list(input)?;
+    if let Some(c) = col
+        && !rows.is_empty()
+    {
+        let names = column_names(&Value::List(rows.clone()));
+        if names.is_empty() {
+            return Err(format!("no column '{c}': this is a plain list, so use count-by with no column"));
+        }
+        let first = c.split('.').next().unwrap_or(c);
+        if !names.iter().any(|n| n == first) {
+            return Err(format!("no column '{c}' (columns: {})", names.join(", ")));
+        }
+    }
+    // (value, count), in order of first appearance; the key is the value's JSON
+    let mut counts: Vec<(Value, i64)> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for row in &rows {
+        let v = match col {
+            Some(c) => get(row, c).unwrap_or(Value::Nothing),
+            None => row.clone(),
+        };
+        let key = to_json(&v);
+        match index.get(&key) {
+            Some(&i) => counts[i].1 += 1,
+            None => {
+                index.insert(key, counts.len());
+                counts.push((v, 1));
+            }
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| cmp_values(&a.0, &b.0)));
+    let name = col.unwrap_or("value").to_string();
+    // `count-by count` would give two columns called count
+    let count = if name == "count" { "rows" } else { "count" };
+    Ok(Value::List(
+        counts
+            .into_iter()
+            .map(|(v, n)| Value::Record(vec![(name.clone(), v), (count.into(), Value::Int(n))]))
+            .collect(),
+    ))
 }
 
 /// Turns aligned text such as `df` or `ps aux` output into a table: the first line
@@ -840,17 +941,48 @@ fn mode_string(mode: u32) -> String {
     s
 }
 
+/// The process ids in /proc.
+fn pids() -> Res<Vec<i64>> {
+    let rd = std::fs::read_dir("/proc").map_err(|e| format!("/proc: {e}"))?;
+    Ok(rd.flatten().filter_map(|e| e.file_name().to_string_lossy().parse().ok()).collect())
+}
+
+/// The CPU time a process has used so far (user + system), in clock ticks.
+fn cpu_ticks(stat_after_name: &[&str]) -> u64 {
+    // fields 14 and 15 of /proc/[pid]/stat; the slice starts at field 3
+    let f = |i: usize| stat_after_name.get(i).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+    f(11) + f(12)
+}
+
+/// Reads /proc/[pid]/stat: the name and the fields after it.
+fn read_stat(pid: i64) -> Option<(String, String)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (open, close) = (stat.find('(')?, stat.rfind(')')?);
+    Some((stat[open + 1..close].to_string(), stat[close + 1..].to_string()))
+}
+
 fn ps() -> Res<Value> {
     let users = read_id_names("/etc/passwd");
+    let ticks = sys::clock_ticks() as f64;
+    // cpu: sample every process's CPU time twice, a short while apart
+    let first: HashMap<i64, u64> = pids()?
+        .into_iter()
+        .filter_map(|pid| {
+            let (_, rest) = read_stat(pid)?;
+            Some((pid, cpu_ticks(&rest.split_whitespace().collect::<Vec<_>>())))
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    std::thread::sleep(std::time::Duration::from_millis(200));
     let mut rows: Vec<(i64, Value)> = Vec::new();
-    let rd = std::fs::read_dir("/proc").map_err(|e| format!("/proc: {e}"))?;
-    for e in rd.flatten() {
-        let Ok(pid) = e.file_name().to_string_lossy().parse::<i64>() else { continue };
-        let dir = e.path();
-        let Ok(stat) = std::fs::read_to_string(dir.join("stat")) else { continue };
-        let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else { continue };
-        let name = stat[open + 1..close].to_string();
-        let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    for pid in pids()? {
+        let elapsed = start.elapsed().as_secs_f64();
+        let dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let Some((name, rest)) = read_stat(pid) else { continue };
+        let rest: Vec<&str> = rest.split_whitespace().collect();
+        let used = cpu_ticks(&rest);
+        let busy = used.saturating_sub(first.get(&pid).copied().unwrap_or(0)) as f64 / ticks;
+        let cpu = (busy / elapsed * 1000.0).round() / 10.0;
         let state = match rest.first().copied().unwrap_or("?") {
             "R" => "running",
             "S" => "sleeping",
@@ -880,7 +1012,9 @@ fn ps() -> Res<Value> {
                 ("name".into(), Value::Str(name)),
                 ("status".into(), Value::Str(state.into())),
                 ("user".into(), Value::Str(users.get(&uid).cloned().unwrap_or_else(|| uid.to_string()))),
+                ("cpu".into(), Value::Float(cpu)),
                 ("mem".into(), Value::Size(rss_kb * 1024)),
+                ("time".into(), Value::Duration((used as f64 / ticks) as i64)),
                 ("command".into(), Value::Str(command)),
             ]),
         ));
@@ -904,6 +1038,330 @@ fn open(args: &[String]) -> Res<Value> {
         "tsv" => parse_csv(&text, '\t'),
         _ => Ok(Value::Str(text)),
     }
+}
+
+/// `sys`: a record about this machine, read from /proc and /etc. Fields that can't
+/// be read are left out instead of failing.
+fn sys_info() -> Value {
+    let read = |p: &str| std::fs::read_to_string(p).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let mut rec: Vec<(String, Value)> = Vec::new();
+    let mut add = |k: &str, v: Option<Value>| {
+        if let Some(v) = v {
+            rec.push((k.to_string(), v));
+        }
+    };
+    add("host", read("/proc/sys/kernel/hostname").map(Value::Str));
+    let os = read("/etc/os-release").or_else(|| read("/usr/lib/os-release")).and_then(|t| {
+        t.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map(|v| v.trim().trim_matches(['"', '\'']).to_string())
+    });
+    add("os", os.map(Value::Str));
+    add("kernel", read("/proc/sys/kernel/osrelease").map(Value::Str));
+    let first_number = |t: String| t.split_whitespace().next().and_then(|x| x.parse::<f64>().ok());
+    add("uptime", read("/proc/uptime").and_then(first_number).map(|u| Value::Duration(u as i64)));
+    let cpus = read("/proc/cpuinfo")
+        .map(|t| t.lines().filter(|l| l.starts_with("processor")).count())
+        .filter(|&n| n > 0)
+        .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()));
+    add("cpus", cpus.map(|n| Value::Int(n as i64)));
+    add("load", read("/proc/loadavg").and_then(first_number).map(Value::Float));
+    let meminfo = read("/proc/meminfo").unwrap_or_default();
+    let kb = |key: &str| -> Option<u64> {
+        meminfo.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?.split_whitespace().next()?.parse().ok()
+    };
+    let size = |n: Option<u64>| n.map(|k| Value::Size(k * 1024));
+    let (total, avail) = (kb("MemTotal"), kb("MemAvailable"));
+    add("memory", size(total));
+    add("memory_used", size(total.zip(avail).map(|(t, a)| t.saturating_sub(a))));
+    add("memory_free", size(avail));
+    if let Some(swap) = kb("SwapTotal").filter(|&s| s > 0) {
+        add("swap", size(Some(swap)));
+        add("swap_used", size(kb("SwapFree").map(|f| swap.saturating_sub(f))));
+    }
+    Value::Record(rec)
+}
+
+/// `du [paths...]`: how much space each path takes, counting everything inside.
+/// With no paths: every entry of the current directory, hidden ones too.
+fn du(args: &[String]) -> Res<Value> {
+    let mut targets: Vec<(String, std::path::PathBuf)> = Vec::new();
+    let mut skipped = 0u64;
+    if args.is_empty() {
+        let rd = std::fs::read_dir(".").map_err(|e| format!("can't read this folder: {}", describe_err(&e)))?;
+        for e in rd {
+            match e {
+                Ok(e) => targets.push((e.file_name().to_string_lossy().into_owned(), e.path())),
+                Err(_) => skipped += 1,
+            }
+        }
+        targets.sort_by_key(|t| t.0.to_lowercase());
+    } else {
+        targets = args.iter().map(|a| (a.clone(), std::path::PathBuf::from(a))).collect();
+    }
+    let mut rows = Vec::new();
+    let mut missing = 0;
+    for (name, path) in targets {
+        let size = match std::fs::symlink_metadata(&path) {
+            Ok(md) => tree_size(&path, &md, &mut skipped)?,
+            Err(e) => {
+                eprintln!("oxsh: du: {name}: {}", describe_err(&e));
+                missing += 1;
+                continue;
+            }
+        };
+        rows.push(Value::Record(vec![("name".into(), Value::Str(name)), ("size".into(), Value::Size(size))]));
+    }
+    if skipped > 0 {
+        let s = if skipped == 1 { "entry" } else { "entries" };
+        eprintln!("oxsh: du: skipped {skipped} unreadable {s} (try sudo to include them)");
+    }
+    if rows.is_empty() && missing > 0 {
+        return Err("nothing to measure".into());
+    }
+    Ok(Value::List(rows))
+}
+
+/// The total length of all files under `path` (or of `path` itself). Symlinks are
+/// counted as links, never followed; a file with several hard links counts once.
+/// Directories themselves count as 0, so totals don't depend on the file system.
+fn tree_size(path: &std::path::Path, md: &std::fs::Metadata, skipped: &mut u64) -> Res<u64> {
+    use std::os::unix::fs::MetadataExt;
+    if !md.is_dir() {
+        return Ok(md.len());
+    }
+    let mut seen = HashSet::new();
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if sys::interrupted() {
+            return Err("interrupted".into());
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            *skipped += 1;
+            continue;
+        };
+        for e in rd {
+            // DirEntry::metadata doesn't follow symlinks
+            let Ok(md) = e.as_ref().map_err(|_| ()).and_then(|e| e.metadata().map_err(|_| ())) else {
+                *skipped += 1;
+                continue;
+            };
+            if md.is_dir() {
+                stack.push(e.map(|e| e.path()).unwrap_or_default());
+            } else if md.nlink() < 2 || seen.insert((md.dev(), md.ino())) {
+                total += md.len();
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// An I/O error in plain words: "no such file or directory", "permission denied".
+fn describe_err(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "no such file or directory".into(),
+        std::io::ErrorKind::PermissionDenied => "permission denied".into(),
+        k => k.to_string().to_lowercase(),
+    }
+}
+
+// ------------------------------------------------------------ each
+
+/// `each <command>`: runs a command once per row. `{column}` becomes that row's value
+/// and `{}` the whole item. Several words are used as they are (values can't turn into
+/// shell syntax); one quoted argument with spaces is shell code, with every value
+/// quoted, so `each 'echo {name} | wc -c'` works too.
+fn each(sh: &mut Shell, args: &[String], input: Value) -> i32 {
+    match each_run(sh, args, input) {
+        Ok(status) => status,
+        Err(e) => {
+            eprintln!("oxsh: each: {e}");
+            1
+        }
+    }
+}
+
+fn each_run(sh: &mut Shell, args: &[String], input: Value) -> Res<i32> {
+    const USAGE: &str = "usage: each <command>, with {column} where each row's value goes (or {} for plain lists)\n  e.g. ls | where size > 1gb | each rm {name}, or ls | get name | each echo {}";
+    if args.is_empty() {
+        return Err(USAGE.into());
+    }
+    let items = as_list(input)?;
+    let wanted: Vec<String> = args.iter().flat_map(|a| placeholders(a)).collect();
+    if wanted.is_empty() {
+        return Err(format!("no {{column}} in the command, so every run would be the same\n{USAGE}"));
+    }
+    check_placeholders(&wanted, &items)?;
+    let code = args.len() == 1 && args[0].contains(char::is_whitespace);
+    let saved = (sh.data_out, sh.pipe_input);
+    // the commands write to the screen (or wherever each's output goes), not to a data pipe
+    (sh.data_out, sh.pipe_input) = (false, false);
+    let catch = sh.interactive && sys::catch_interrupts();
+    let mut failed = false;
+    let mut status = 0;
+    for item in &items {
+        let src = if code {
+            fill_code(&args[0], item)
+        } else {
+            args.iter().map(|a| shell_quote(&fill(a, item))).collect::<Vec<_>>().join(" ")
+        };
+        status = sh.run_source(&src, "each");
+        failed |= status != 0;
+        if status == 130 || sys::interrupted() || sh.flow != crate::shell::Flow::None {
+            break;
+        }
+    }
+    if catch {
+        sys::stop_catching_interrupts();
+    }
+    (sh.data_out, sh.pipe_input) = saved;
+    Ok(if status == 130 || sys::interrupted() { 130 } else { failed as i32 })
+}
+
+/// The placeholder names in a word: `rm {name}` → ["name"], `echo {}` → [""].
+/// Braces around anything else (`{a,b}`, `{ x; }`) are left alone.
+fn placeholders(word: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = word;
+    while let Some((_, name, end)) = next_placeholder(rest) {
+        out.push(name.to_string());
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// Finds the next `{name}` in `s`: where it starts, the name, and where it ends.
+/// `${var}` is a shell variable, not a placeholder.
+fn next_placeholder(s: &str) -> Option<(usize, &str, usize)> {
+    let mut from = 0;
+    while let Some(i) = s[from..].find('{').map(|i| i + from) {
+        let close = s[i..].find('}').map(|c| c + i);
+        if let Some(c) = close
+            && !s[..i].ends_with('$')
+            && s[i + 1..c].chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+        {
+            return Some((i, &s[i + 1..c], c + 1));
+        }
+        from = i + 1;
+    }
+    None
+}
+
+/// Fails, before anything runs, if a placeholder names a column that isn't there.
+fn check_placeholders(wanted: &[String], items: &[Value]) -> Res<()> {
+    let names = column_names(&Value::List(items.to_vec()));
+    for w in wanted.iter().filter(|w| !w.is_empty() && *w != "it") {
+        let first = w.split('.').next().unwrap_or(w);
+        if names.is_empty() && !items.is_empty() {
+            return Err(format!("no column '{w}': these are plain values, so use {{}} for each one"));
+        }
+        if !items.is_empty() && !names.iter().any(|n| n == first) {
+            return Err(format!("no column '{w}' (columns: {})", names.join(", ")));
+        }
+        // a path into nested data (`{user.name}`) must at least work for the first row
+        if w.contains('.')
+            && let Some(row) = items.first()
+            && get(row, w).is_err()
+        {
+            return Err(format!("can't find {{{w}}} in the first row (try {{{first}}} to see what's there)"));
+        }
+    }
+    Ok(())
+}
+
+/// Replaces the placeholders in `word` with the item's values, as plain text (sizes in
+/// bytes, durations in seconds).
+fn fill(word: &str, item: &Value) -> String {
+    let mut out = String::new();
+    let mut rest = word;
+    while let Some((start, name, end)) = next_placeholder(rest) {
+        out.push_str(&rest[..start]);
+        out.push_str(&placeholder_text(name, item));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Like [`fill`], for shell code: every value is quoted so that it stays one plain
+/// word, whether the placeholder is bare, inside '…' or inside "…".
+fn fill_code(code: &str, item: &Value) -> String {
+    let mut out = String::new();
+    let mut done = 0;
+    while let Some((start, name, end)) = next_placeholder(&code[done..]) {
+        let (start, end) = (done + start, done + end);
+        out.push_str(&code[done..start]);
+        let q = shell_quote(&placeholder_text(name, item));
+        // close the surrounding quotes, add the quoted value, and open them again
+        out.push_str(&match quote_context(&code[..start]) {
+            Quoting::Single => format!("'{q}'"),
+            Quoting::Double => format!("\"{q}\""),
+            Quoting::None => q,
+        });
+        done = end;
+    }
+    out.push_str(&code[done..]);
+    out
+}
+
+/// The value a placeholder stands for, as text: `{}` and `{it}` are the whole item.
+fn placeholder_text(name: &str, item: &Value) -> String {
+    let v = if name.is_empty() || name == "it" { item.clone() } else { get(item, name).unwrap_or(Value::Nothing) };
+    cell_plain(&v)
+}
+
+/// What kind of quotes are open at the end of a piece of shell code.
+#[derive(Debug, PartialEq)]
+enum Quoting {
+    None,
+    Single,
+    Double,
+}
+
+/// Follows the quotes, `$(…)` and backticks in `code` to see which quotes are still
+/// open at its end (`echo "a $(b '` → single quotes).
+fn quote_context(code: &str) -> Quoting {
+    // open things, innermost last: '"' for double quotes, '(' for $(…), '`' for backticks
+    let mut open: Vec<char> = Vec::new();
+    let mut chars = code.chars().peekable();
+    while let Some(c) = chars.next() {
+        let in_double = open.last() == Some(&'"');
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '\'' if !in_double => {
+                if !chars.by_ref().any(|c| c == '\'') {
+                    return Quoting::Single;
+                }
+            }
+            '"' if in_double => {
+                open.pop();
+            }
+            '"' => open.push('"'),
+            '`' if open.last() == Some(&'`') => {
+                open.pop();
+            }
+            '`' => open.push('`'),
+            '$' if chars.peek() == Some(&'(') => {
+                chars.next();
+                open.push('(');
+            }
+            '(' if !in_double => open.push('('),
+            ')' if open.last() == Some(&'(') => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    if open.last() == Some(&'"') { Quoting::Double } else { Quoting::None }
+}
+
+/// Quotes text so the shell reads it back as exactly one word: `it's` → `'it'\''s'`.
+pub fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_-+:,./@%".contains(c)) {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 // ------------------------------------------------------------ JSON
@@ -961,6 +1419,12 @@ fn write_json(v: &Value, out: &mut String, indent: Option<usize>, depth: usize, 
             let _ = write!(out, "{{\"$date\":{t}}}");
         }
         Value::Date(t) => json_str(&format_date(*t), out),
+        Value::Duration(d) if typed => {
+            let _ = write!(out, "{{\"$dur\":{d}}}");
+        }
+        Value::Duration(d) => {
+            let _ = write!(out, "{d}");
+        }
         Value::Str(s) => json_str(s, out),
         Value::List(l) => {
             if l.is_empty() {
@@ -1081,6 +1545,7 @@ impl Json<'_> {
                     match k.as_str() {
                         "$size" => return Ok(Value::Size(*n as u64)),
                         "$date" => return Ok(Value::Date(*n)),
+                        "$dur" => return Ok(Value::Duration(*n)),
                         _ => {}
                     }
                 }
@@ -1376,6 +1841,19 @@ pub fn human_size(n: u64) -> String {
     format!("{x:.1} EB")
 }
 
+/// "45s", "3m 20s", "2h 5m", "3d 4h": the two biggest units, the second left out when 0.
+pub fn human_duration(secs: i64) -> String {
+    let sign = if secs < 0 { "-" } else { "" };
+    let a = secs.unsigned_abs();
+    let (big, big_unit, small, small_unit) = match a {
+        a if a < 60 => return format!("{sign}{a}s"),
+        a if a < 3600 => (a / 60, "m", a % 60, "s"),
+        a if a < 86400 => (a / 3600, "h", a / 60 % 60, "m"),
+        a => (a / 86400, "d", a / 3600 % 24, "h"),
+    };
+    if small == 0 { format!("{sign}{big}{big_unit}") } else { format!("{sign}{big}{big_unit} {small}{small_unit}") }
+}
+
 fn fmt_float(f: f64) -> String {
     if f.fract() == 0.0 && f.abs() < 1e15 {
         format!("{f:.1}")
@@ -1394,8 +1872,14 @@ fn cell_plain(v: &Value) -> String {
         Value::Float(f) => fmt_float(*f),
         Value::Size(n) => n.to_string(),
         Value::Date(t) => format_date(*t),
+        Value::Duration(d) => d.to_string(),
         Value::Str(s) => s.clone(),
-        other => to_json(other),
+        // nested data as JSON, the way `to json` writes it (sizes in bytes, no tags)
+        other => {
+            let mut s = String::new();
+            write_json(other, &mut s, None, 0, false);
+            s
+        }
     }
 }
 
@@ -1404,6 +1888,7 @@ fn cell_pretty(v: &Value) -> String {
     match v {
         Value::Size(n) => human_size(*n),
         Value::Date(t) => relative_date(*t, now()),
+        Value::Duration(d) => human_duration(*d),
         Value::List(l) => format!("[list {} item{}]", l.len(), if l.len() == 1 { "" } else { "s" }),
         Value::Record(r) => format!("{{record {} field{}}}", r.len(), if r.len() == 1 { "" } else { "s" }),
         Value::Str(s) => s.replace('\n', "↵").replace('\t', " "),
@@ -1472,6 +1957,7 @@ fn cell_for(v: &Value, col: &str, row: Option<&[(String, Value)]>) -> Cell {
         Value::Size(_) => ("\x1b[36m", true),
         Value::Int(_) | Value::Float(_) => ("", true),
         Value::Date(_) => ("\x1b[35m", false),
+        Value::Duration(_) => ("\x1b[33m", true),
         Value::Bool(_) => ("\x1b[96m", false),
         Value::List(_) | Value::Record(_) | Value::Nothing => ("\x1b[2m", false),
         Value::Str(_) if col == "name" => match row.and_then(|r| field(r, "type")) {
@@ -1512,7 +1998,7 @@ fn draw_table(header: Option<Vec<String>>, mut rows: Vec<Vec<Cell>>, width: usiz
         if w <= 12 {
             break;
         }
-        widths[i] = (w - (total(&widths) - width)).max(12);
+        widths[i] = w.saturating_sub(total(&widths) - width).max(12);
     }
     // still too wide: drop trailing columns and mark that with a … column
     let mut dropped = false;
@@ -1707,10 +2193,117 @@ mod tests {
         assert_eq!(parse_size("big"), None);
         assert_eq!(parse_duration("2day"), Some(172800));
         assert_eq!(parse_duration("90min"), Some(5400));
+        assert_eq!(parse_duration("1h30m"), Some(5400));
+        assert_eq!(parse_duration("3m 20s"), Some(200));
+        assert_eq!(parse_duration("3d 4h"), Some(3 * 86400 + 4 * 3600));
+        assert_eq!(parse_duration("3m x"), None);
         assert_eq!(human_size(999), "999 B");
         assert_eq!(human_size(4200), "4.2 kB");
         assert_eq!(civil_from_days(days_from_civil(2024, 2, 29)), (2024, 2, 29));
         assert_eq!(relative_date(1000, 1000 + 7200), "2 hours ago");
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(human_duration(45), "45s");
+        assert_eq!(human_duration(200), "3m 20s");
+        assert_eq!(human_duration(120), "2m");
+        assert_eq!(human_duration(7500), "2h 5m");
+        assert_eq!(human_duration(86400 * 3 + 3600 * 4 + 59), "3d 4h");
+        assert_eq!(human_duration(-90), "-1m 30s");
+        let rec = Value::Record(vec![("name".into(), s("a")), ("up".into(), Value::Duration(5400))]);
+        let t = Value::List(vec![rec.clone(), Value::Record(vec![("up".into(), Value::Duration(30))])]);
+        assert_eq!(parse_json(&to_json(&t), true).unwrap(), t);
+        assert_eq!(exec("to", &["json".into(), "-r".into()], rec).unwrap(), s("{\"name\":\"a\",\"up\":5400}\n"));
+        let up = |op: &str, lit: &str| where_(&["up".into(), op.into(), lit.into()], t.clone()).unwrap();
+        assert_eq!(up(">", "1hr"), Value::List(vec![t_row(&t, 0)]));
+        assert_eq!(up("<", "60"), Value::List(vec![t_row(&t, 1)]));
+        assert!(where_(&["up".into(), ">".into(), "soon".into()], t.clone()).is_err());
+        let ups = get(&t, "up").unwrap();
+        assert_eq!(math(&["sum".into()], ups.clone()).unwrap(), Value::Duration(5430));
+        assert_eq!(math(&["avg".into()], ups.clone()).unwrap(), Value::Duration(2715));
+        assert_eq!(math(&["max".into()], ups).unwrap(), Value::Duration(5400));
+        assert_eq!(get(&sort_by(&["up".into()], t.clone()).unwrap(), "0.up").unwrap(), Value::Duration(30));
+        assert_eq!(cell_plain(&Value::Duration(90)), "90");
+    }
+
+    fn t_row(t: &Value, i: usize) -> Value {
+        get(t, &i.to_string()).unwrap()
+    }
+
+    #[test]
+    fn counting() {
+        let t = Value::List(
+            ["ann", "bob", "ann", "cat", "bob", "ann"]
+                .iter()
+                .map(|u| Value::Record(vec![("user".into(), s(u)), ("n".into(), Value::Int(1))]))
+                .collect(),
+        );
+        let c = count_by(&["user".into()], t.clone()).unwrap();
+        assert_eq!(get(&c, "user").unwrap(), Value::List(vec![s("ann"), s("bob"), s("cat")]));
+        assert_eq!(get(&c, "count").unwrap(), Value::List(vec![Value::Int(3), Value::Int(2), Value::Int(1)]));
+        assert!(count_by(&["nope".into()], t).unwrap_err().contains("columns: user, n"));
+        // ties are sorted by value; text counts its lines
+        let c = count_by(&[], s("b\na\nb\na\nc\n")).unwrap();
+        assert_eq!(get(&c, "value").unwrap(), Value::List(vec![s("a"), s("b"), s("c")]));
+        assert_eq!(count_by(&["it".into()], s("x\n")).unwrap(), count_by(&[], s("x\n")).unwrap());
+        assert!(count_by(&["user".into()], s("x\n")).unwrap_err().contains("plain list"));
+        let c = count_by(&["count".into()], count_by(&[], s("a\nb\n")).unwrap()).unwrap();
+        assert_eq!(column_names(&c), ["count", "rows"]);
+    }
+
+    #[test]
+    fn each_templates() {
+        assert_eq!(placeholders("{name}-{age}.txt"), ["name", "age"]);
+        assert_eq!(placeholders("{}"), [""]);
+        assert!(placeholders("{a,b} { x; } ${HOME}x").is_empty());
+        let row = Value::Record(vec![("name".into(), s("it's a $x; y")), ("size".into(), Value::Size(5))]);
+        assert_eq!(fill("{name}:{size}", &row), "it's a $x; y:5");
+        assert_eq!(fill_code("echo {name} {a,b}", &row), "echo 'it'\\''s a $x; y' {a,b}");
+        assert_eq!(fill_code("${HOME}/{size}", &row), "${HOME}/5");
+        // quotes around a placeholder are closed and reopened around the quoted value
+        assert_eq!(fill_code("echo \"<{name}>\"", &row), "echo \"<\"'it'\\''s a $x; y'\">\"");
+        assert_eq!(fill_code("echo '<{name}>'", &row), "echo '<''it'\\''s a $x; y''>'");
+        assert_eq!(quote_context("echo \"$(basename "), Quoting::None);
+        assert_eq!(quote_context("echo \"$(basename '"), Quoting::Single);
+        assert_eq!(quote_context("echo \"a\\\" `x` "), Quoting::Double);
+        assert_eq!(quote_context("echo 'a\"' \"b'"), Quoting::Double);
+        assert_eq!(shell_quote("plain.txt"), "plain.txt");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("a=b"), "'a=b'");
+        assert!(check_placeholders(&["name".into()], std::slice::from_ref(&row)).is_ok());
+        assert!(
+            check_placeholders(&["nope".into()], std::slice::from_ref(&row)).unwrap_err().contains("columns: name")
+        );
+        assert!(check_placeholders(&["name".into()], &[s("x")]).unwrap_err().contains("use {}"));
+        assert!(check_placeholders(&["".into()], &[s("x")]).is_ok());
+    }
+
+    #[test]
+    fn du_counts_file_lengths() {
+        let d = std::env::temp_dir().join(format!("oxsh-du-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("a/b")).unwrap();
+        std::fs::write(d.join("a/b/f"), vec![0u8; 3000]).unwrap();
+        std::fs::write(d.join("a/g"), "hello").unwrap();
+        std::os::unix::fs::symlink("/usr", d.join("a/link")).unwrap();
+        std::fs::hard_link(d.join("a/g"), d.join("a/g2")).unwrap();
+        let mut skipped = 0;
+        let md = std::fs::symlink_metadata(d.join("a")).unwrap();
+        // 3000 + 5 (hard links count once) + 4 (the symlink itself, "/usr")
+        assert_eq!(tree_size(&d.join("a"), &md, &mut skipped).unwrap(), 3009);
+        assert_eq!(skipped, 0);
+        assert!(args_supported("du", &["a".into(), "b c".into()]));
+        assert!(!args_supported("du", &["-sh".into()]));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn sys_has_the_basics() {
+        let v = sys_info();
+        assert!(matches!(get(&v, "kernel"), Ok(Value::Str(_))));
+        assert!(matches!(get(&v, "uptime"), Ok(Value::Duration(_))));
+        assert!(matches!(get(&v, "memory"), Ok(Value::Size(_))));
     }
 
     #[test]
@@ -1723,5 +2316,16 @@ mod tests {
         let p = plain(&table());
         assert!(p.starts_with("name"));
         assert!(p.contains("4000000000"));
+    }
+
+    #[test]
+    fn narrow_tables_with_many_columns_dont_panic() {
+        // the widest column is shorter than the amount that doesn't fit
+        let long = "x".repeat(20);
+        let row = Value::Record((0..9).map(|i| (format!("column{i}"), s(&long))).collect());
+        for width in [20, 40, 70, 100] {
+            let out = pretty(&Value::List(vec![row.clone(), row.clone()]), width);
+            assert!(out.lines().all(|l| crate::editor::visible_width(l) <= width.max(30)), "{out}");
+        }
     }
 }

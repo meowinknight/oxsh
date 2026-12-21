@@ -2,6 +2,16 @@
 
 oxsh follows [semantic versioning](https://semver.org/): while it's 0.x, a new minor version (0.3.0) adds features and a patch version (0.3.1) fixes bugs.
 
+## v0.3.0: each, count-by, sys, du
+
+- **`each`** runs a command for every row: `ls | where size > 1gb | each rm {name}`, `ls | get name | each echo {}`. Values are always passed safely, even file names with spaces, quotes, `;` or `$`.
+- **`count-by`** counts rows per value, most common first: `ps | count-by user`, `cat log | count-by`.
+- **`sys`** shows the machine: os, kernel, uptime, cpus, load, memory and swap.
+- **`du`** gives disk usage as a table: `du | sort-by size -r`. `du` with options is still the normal `du`.
+- **`ps`** has new `cpu` (percent of one CPU, right now) and `time` (CPU time used) columns.
+- **Durations** are a new kind of value: shown as `3m 20s` in tables, seconds in plain text, and `where uptime > 1hr` (or `1h30m`) works.
+- Fixed: wide tables (like `ps`) could crash oxsh on a narrow terminal.
+
 ## v0.2.1
 
 - Tests no longer assume that folders are small (on most Linux filesystems a folder's own size is 4 kB), so CI passes on Ubuntu.
