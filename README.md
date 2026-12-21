@@ -1,12 +1,12 @@
 # oxsh
 
-**A friendly, interactive Unix shell written in Rust, with zero dependencies.**
+**The usability of fish. The data of nu. None of the learning curve.**
 
-oxsh aims to feel like [fish](https://fishshell.com/) when you use it, to give you [nushell](https://www.nushell.sh/)-style tables without nushell's learning curve, and to read like a POSIX shell when you script it:
+oxsh is an interactive shell written in Rust. It brings together the two things modern shells do best:
 
-- **Fish-style interactive features.** Syntax highlighting as you type, grey autosuggestions taken from your history, Tab completion, readable error messages, and "did you mean" hints.
-- **Tables and data, the easy way.** `ls`, `ps` and `open file.json` give you tables. You can filter and sort them with plain words: `ls | where size > 10mb | sort-by modified`. There are no closures and no type annotations, and normal programs still get normal text.
-- **POSIX-style syntax.** `if … then … fi`, `for … do … done`, `$(…)`, `&&`, `2>&1`, here-documents. The shell syntax you already know, and the syntax Stack Overflow answers are written in, mostly just works.
+- **Usability, like [fish](https://fishshell.com/).** It's nice to use from the first minute with no setup: syntax highlighting as you type, grey autosuggestions from your history, Tab completion, a git-aware prompt, readable errors and "did you mean" hints.
+- **Data, like [nushell](https://www.nushell.sh/).** `ls`, `ps` and `open file.json` give you real tables that you filter and sort with plain words: `ls | where size > 10mb | sort-by modified`. File sizes are sizes and dates are dates, and the output is drawn as clean tables.
+- **Without nushell's learning curve.** There are no closures, type annotations or new language to learn. Commands you already know (`cd`, `grep`, `git`, `$(…)`, `&&`, `for … do … done`) work the way you expect, and normal programs still get normal text, so `ls | grep` and copy-pasted commands from the internet just work.
 - **No dependencies at all.** The line editor, glob matcher, arithmetic evaluator, job control and every system call binding are written from scratch on top of Rust's standard library. `Cargo.toml` has an empty `[dependencies]` section.
 
 ```text
@@ -24,9 +24,11 @@ meow@arch ~/oxsh (main) ❯ ps | where mem > 500mb | select name mem
 ├───┼─────────┼──────────┤
 │ 0 │ firefox │ 812.4 MB │
 ╰───┴─────────┴──────────╯
-meow@arch ~/oxsh (main) ❯ for f in src/*.rs; do wc -l $f; done | sort -n | tail -2
-1087 src/parser.rs
-1384 src/data.rs
+meow@arch ~/oxsh (main) ❯ open package.json | get dependencies
+╭─────────┬─────────╮
+│ express │ ^4.19.2 │
+│ zod     │ ^3.23.8 │
+╰─────────┴─────────╯
 meow@arch ~/oxsh (main) ❯ ecoh hi
 oxsh: unknown command: ecoh (did you mean 'echo'?)
 meow@arch ~/oxsh (main) [127] ❯ sleep 100
@@ -35,7 +37,7 @@ oxsh: job 1 'sleep 100' has stopped (fg to resume)
 meow@arch ~/oxsh (main) [148] ❯ fg
 ```
 
-> **Status: early (0.1).** oxsh is young. It's fine for everyday interactive use and small scripts. For important scripts, keep using `#!/bin/sh` or bash until oxsh's POSIX coverage grows (see [Differences from POSIX sh and bash](#differences-from-posix-sh-and-bash)).
+> **Status: early (0.1).** oxsh is young. It's fine for everyday interactive use, the table commands and small scripts. For important scripts, keep using `#!/bin/bash` for now (see [Differences from POSIX sh and bash](#differences-from-posix-sh-and-bash)).
 
 ---
 
@@ -90,19 +92,25 @@ meow@arch ~/oxsh (main) [148] ❯ fg
 
 ## Why another shell?
 
-Mostly to learn how shells really work, and to end up with one I actually enjoy using. Today's choices pull in two directions:
+Because the two best modern shells each make you give something up:
 
-| | Nice to use | Knows the syntax you already know |
-|---|---|---|
-| bash | so-so (you need to set it up) | ✅ |
-| zsh | ✅ (with plugins) | ✅ |
-| fish | ✅ out of the box | ❌ its own syntax (`set x 1`, `end`, `(cmd)`) |
-| nushell | ✅ tables everywhere | ❌ a new language, with types and closures to learn |
-| **oxsh** | ✅ out of the box, with tables | ✅ |
+| | Nice to use out of the box | Tables and data | Easy to pick up |
+|---|---|---|---|
+| bash | ❌ needs a lot of setup | ❌ text only | ✅ |
+| zsh | ✅ with plugins | ❌ text only | ✅ |
+| fish | ✅ | ❌ text only | ✅ mostly (its own syntax: `set x 1`, `end`) |
+| nushell | ✅ | ✅ | ❌ a new language, with types and closures |
+| **oxsh** | ✅ | ✅ | ✅ |
 
-oxsh tries to be fish's out-of-the-box experience on top of the POSIX syntax everyone already types. It borrows nushell's best idea, tables you can filter and sort, but keeps it simple: the data commands take plain words (`where size > 1mb`), and everything else in the shell still works on plain text. It also fixes the most common foot-gun in POSIX shells, **word splitting of variables**: in oxsh `$file` is always exactly one argument, even when it contains spaces, and you don't need to write `"$file"` everywhere (see [Word splitting: the rules](#word-splitting-the-rules)).
+**fish** proved that a shell can be pleasant without any configuration. **nushell** proved that a shell's output can be real data instead of text you have to pick apart with `grep`, `awk` and `cut`. But nushell asks you to learn a whole new language first, and fish doesn't do data at all.
 
-It's also meant as a readable example of how a shell works: about 6,000 lines of commented Rust where you can see every `fork`, `pipe`, `dup2`, `setpgid` and `tcsetpgrp` call. Nothing is hidden inside a library.
+oxsh takes **fish's usability** and **nushell's best idea**, tables you can filter and sort, and keeps the data part simple:
+
+- **Plain words.** `where size > 1mb`, `where modified < 1day`, `sort-by mem -r`. There are no closures, no `{|it| …}` and no quoting.
+- **Tables only where they help.** `ls | grep x`, `ls > files.txt` and every normal program keep working on text. Tables appear when you look at output on screen or pipe it into a data command.
+- **Familiar everything else.** `cd`, `&&`, `$(…)`, `for … do … done`: what you already know works. It even fixes the classic shell foot-gun: `$file` is always one argument, even with spaces in it, so you never need `"$file"` (see [Word splitting: the rules](#word-splitting-the-rules)).
+
+It's also meant as a readable example of how a shell works: about 8,000 lines of commented Rust where you can see every `fork`, `pipe`, `dup2`, `setpgid` and `tcsetpgrp` call. Nothing is hidden inside a library.
 
 ---
 
@@ -506,7 +514,7 @@ ps aux | detect columns | sort-by %CPU -r | first 5 | select USER %CPU COMMAND
 
 ## The language
 
-oxsh's syntax is POSIX `sh` syntax with a few deliberate changes (see [Word splitting](#word-splitting-the-rules) and [Differences](#differences-from-posix-sh-and-bash)). If you know bash, you know oxsh.
+For everything that isn't a data command, oxsh uses the familiar `sh`/bash syntax, with a few deliberate improvements (see [Word splitting](#word-splitting-the-rules) and [Differences](#differences-from-posix-sh-and-bash)). If you've used bash, you already know it, and nothing new is needed to get started.
 
 ### Commands, pipelines and lists
 
@@ -998,7 +1006,7 @@ Not implemented (yet). Pull requests welcome:
 
 ## How it works (architecture)
 
-oxsh is one binary built from these modules, about 6,000 lines including tests:
+oxsh is one binary built from these modules, about 8,000 lines including tests:
 
 ```text
 src/

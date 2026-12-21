@@ -1,4 +1,5 @@
-//! oxsh: a fish-style shell with POSIX-style syntax, written in Rust with no dependencies.
+//! oxsh: the usability of fish and the data of nu, without the learning curve.
+//! A shell written in Rust with no dependencies.
 //!
 //! ```text
 //! oxsh                      interactive shell (when stdin is a terminal)
