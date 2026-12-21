@@ -1,0 +1,37 @@
+#!/usr/bin/env oxsh
+# A tour of the scripting language. Run with: oxsh examples/demo.oxsh a "b c"
+
+echo "script: $0, $# args: $@"
+
+for arg in "$@"; do
+    echo "  arg: <$arg>"
+done
+
+greet() {
+    local name=${1:-world}
+    echo "hello, $name"
+}
+greet
+greet oxsh
+
+count=0
+while [ $count -lt 3 ]; do
+    count=$((count + 1))
+done
+echo "counted to $count, squared: $((count ** 2))"
+
+case "$(uname)" in
+    Linux) echo "running on Linux" ;;
+    *)     echo "running somewhere else" ;;
+esac
+
+files=$(ls | wc -l)
+echo "$files entries in $(pwd)"
+
+cat <<EOF2
+here-document with $count expanded
+EOF2
+
+if command -v git >/dev/null 2>&1 && git rev-parse --git-dir >/dev/null 2>&1; then
+    echo "in a git repo on branch $(git branch --show-current)"
+fi

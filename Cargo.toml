@@ -1,0 +1,16 @@
+[package]
+name = "oxsh"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "A fish-style shell with POSIX-style syntax, written in Rust with no dependencies"
+repository = "https://github.com/meowinknight/oxsh"
+readme = "README.md"
+keywords = ["shell", "cli", "terminal", "posix"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+
+[profile.release]
+lto = true
+codegen-units = 1

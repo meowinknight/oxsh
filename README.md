@@ -1,16 +1,933 @@
 # oxsh
 
-A fish-style shell written in Rust.
+**A friendly, interactive Unix shell written in Rust, with zero dependencies.**
 
-- POSIX-compatible scripts and one-liners, with fish-style niceties: autosuggestions, syntax highlighting, and clear errors.
-- Built to be used daily, and to be readable as a learning project.
+oxsh aims to feel like [fish](https://fishshell.com/) when you use it and like a POSIX shell when you script it:
 
-**Status:** early development. Nothing works yet.
+- **Fish-style interactive features.** Syntax highlighting as you type, grey autosuggestions taken from your history, Tab completion, readable error messages, and "did you mean" hints.
+- **POSIX-style syntax.** `if … then … fi`, `for … do … done`, `$(…)`, `&&`, `2>&1`, here-documents. The shell syntax you already know, and the syntax Stack Overflow answers are written in, mostly just works.
+- **No dependencies at all.** The line editor, glob matcher, arithmetic evaluator, job control and every system call binding are written from scratch on top of Rust's standard library. `Cargo.toml` has an empty `[dependencies]` section.
 
-## Building
-
-Requires Rust (stable). Install it with [rustup](https://rustup.rs).
-
+```text
+meow@arch ~/oxsh (main) ❯ for f in src/*.rs; do wc -l $f; done | sort -n | tail -3
+625 src/builtins.rs
+761 src/exec.rs
+1087 src/parser.rs
+meow@arch ~/oxsh (main) ❯ ecoh hi
+oxsh: unknown command: ecoh (did you mean 'echo'?)
+meow@arch ~/oxsh (main) [127] ❯ sleep 100
+^Z
+oxsh: job 1 'sleep 100' has stopped (fg to resume)
+meow@arch ~/oxsh (main) [148] ❯ fg
 ```
-cargo build
+
+> **Status: early (0.1).** oxsh is young. It's fine for everyday interactive use and small scripts. For important scripts, keep using `#!/bin/sh` or bash until oxsh's POSIX coverage grows (see [Differences from POSIX sh and bash](#differences-from-posix-sh-and-bash)).
+
+---
+
+## Table of contents
+
+1. [Why another shell?](#why-another-shell)
+2. [Installing](#installing)
+3. [Using oxsh as your login shell](#using-oxsh-as-your-login-shell)
+4. [Command-line usage](#command-line-usage)
+5. [The interactive shell](#the-interactive-shell)
+   - [The prompt](#the-prompt)
+   - [Syntax highlighting](#syntax-highlighting)
+   - [Autosuggestions](#autosuggestions)
+   - [Tab completion](#tab-completion)
+   - [History](#history)
+   - [Key bindings](#key-bindings)
+   - [Multi-line commands](#multi-line-commands)
+6. [The language](#the-language)
+   - [Commands, pipelines and lists](#commands-pipelines-and-lists)
+   - [Quoting](#quoting)
+   - [Variables](#variables)
+   - [Parameter expansion](#parameter-expansion)
+   - [Command substitution](#command-substitution)
+   - [Arithmetic](#arithmetic)
+   - [Word splitting: the rules](#word-splitting-the-rules)
+   - [Globbing](#globbing)
+   - [Tilde expansion](#tilde-expansion)
+   - [Redirections](#redirections)
+   - [Here-documents](#here-documents)
+   - [Control flow](#control-flow)
+   - [Functions](#functions)
+   - [Aliases](#aliases)
+   - [Comments](#comments)
+7. [Builtin commands](#builtin-commands)
+8. [Job control](#job-control)
+9. [Configuration](#configuration)
+10. [Environment variables oxsh uses](#environment-variables-oxsh-uses)
+11. [Exit statuses](#exit-statuses)
+12. [Differences from POSIX sh and bash](#differences-from-posix-sh-and-bash)
+13. [How it works (architecture)](#how-it-works-architecture)
+14. [Development](#development)
+15. [Roadmap](#roadmap)
+16. [FAQ](#faq)
+
+---
+
+## Why another shell?
+
+Mostly to learn how shells really work, and to end up with one I actually enjoy using. Today's choices pull in two directions:
+
+| | Nice to use | Knows the syntax you already know |
+|---|---|---|
+| bash | so-so (you need to set it up) | ✅ |
+| zsh | ✅ (with plugins) | ✅ |
+| fish | ✅ out of the box | ❌ its own syntax (`set x 1`, `end`, `(cmd)`) |
+| nushell | ✅ | ❌ a new language built around structured data |
+| **oxsh** | ✅ out of the box | ✅ |
+
+oxsh tries to be fish's out-of-the-box experience on top of the POSIX syntax everyone already types. It also fixes the most common foot-gun in POSIX shells, **word splitting of variables**: in oxsh `$file` is always exactly one argument, even when it contains spaces, and you don't need to write `"$file"` everywhere (see [Word splitting: the rules](#word-splitting-the-rules)).
+
+It's also meant as a readable example of how a shell works: about 6,000 lines of commented Rust where you can see every `fork`, `pipe`, `dup2`, `setpgid` and `tcsetpgrp` call. Nothing is hidden inside a library.
+
+---
+
+## Installing
+
+oxsh runs on **Linux** (x86_64; see the [FAQ](#faq) for other platforms). You need a Rust toolchain, 1.85 or newer for edition 2024. Get one from [rustup.rs](https://rustup.rs) if you don't have one.
+
+### From source (recommended for now)
+
+```sh
+git clone https://github.com/meowinknight/oxsh
+cd oxsh
+cargo build --release
+./target/release/oxsh          # try it without installing
 ```
+
+To install the binary to `~/.cargo/bin/oxsh`:
+
+```sh
+cargo install --path .
+```
+
+Make sure `~/.cargo/bin` is on your `PATH`.
+
+### Directly from GitHub
+
+```sh
+cargo install --git https://github.com/meowinknight/oxsh
+```
+
+The release binary is under 1 MB and starts instantly. It has no runtime dependencies besides libc.
+
+### Uninstalling
+
+```sh
+cargo uninstall oxsh
+rm -rf ~/.config/oxsh ~/.local/share/oxsh     # config and history, if you want them gone
+```
+
+---
+
+## Using oxsh as your login shell
+
+**Try it inside your current shell first.** Just run `oxsh`, and type `exit` or press Ctrl+D to leave.
+
+To make it the default shell **for your terminal emulator only** (the safest option), set the terminal's "custom command" to the path of `oxsh`. For example:
+
+- **XFCE Terminal:** Preferences → General → "Run a custom command instead of my shell" → `/home/you/.cargo/bin/oxsh`
+- **GNOME Terminal:** Preferences → your profile → Command → "Run a custom command instead of my shell"
+- **Ghostty:** `command = /home/you/.cargo/bin/oxsh` in `~/.config/ghostty/config`
+- **Kitty:** `shell /home/you/.cargo/bin/oxsh` in `kitty.conf`
+- **Alacritty:** `[terminal.shell] program = "/home/you/.cargo/bin/oxsh"`
+
+To make it your actual **login shell** (used everywhere, including SSH and TTYs), add it to `/etc/shells` and run `chsh`:
+
+```sh
+command -v oxsh | sudo tee -a /etc/shells
+chsh -s "$(command -v oxsh)"
+```
+
+> ⚠️ oxsh doesn't yet read `/etc/profile` or `~/.profile` in login mode. Environment variables that your system sets up there won't be set. Until it does, the terminal-emulator route above is the better choice: your login session still runs bash or sh, which sets up the environment, and oxsh inherits it.
+
+---
+
+## Command-line usage
+
+```text
+oxsh                          interactive shell (when stdin and stdout are a terminal)
+oxsh script.oxsh [args...]    run a script; $0 = script.oxsh, $1... = args
+oxsh -c 'commands' [name [args...]]
+                              run commands; $0 = name, $1... = args
+oxsh -n script.oxsh           parse only: report syntax errors without running anything
+oxsh -i                       force interactive mode
+command | oxsh                read commands from stdin
+oxsh --version | --help
+```
+
+Examples:
+
+```sh
+oxsh -c 'echo $0 got $# args: "$@"' myname a 'b c'
+# → myname got 2 args: a b c
+
+oxsh -n deploy.oxsh && echo "syntax OK"
+
+echo 'for i in 1 2 3; do echo $i; done' | oxsh
+```
+
+A script's exit status is the status of its last command, or the argument to `exit`. A **syntax error anywhere in a script stops the whole script before anything runs** and gives status 2. oxsh parses the whole file first, so a typo on line 200 doesn't leave lines 1 to 199 half-done.
+
+`#!/usr/bin/env oxsh` works as a shebang line. In oxsh, `#` starts a comment, so the line is ignored when the script runs.
+
+---
+
+## The interactive shell
+
+### The prompt
+
+The default prompt shows:
+
+```text
+user@host ~/path/to/dir (branch) [1] ❯
+```
+
+| Part | Meaning |
+|---|---|
+| `user@host` | green |
+| `~/path/to/dir` | cyan; your home directory is shown as `~` |
+| `(branch)` | magenta; the current git branch, or a short commit hash when HEAD is detached. It's found by reading `.git/HEAD` directly, so it costs nothing and never starts `git`. Works in worktrees and submodules too. |
+| `[1]` | red; the exit status of the last command, shown only when it's not 0 |
+| `❯` | green after success, red after failure; becomes `#` when you're root |
+
+To use your own prompt, define a function named `oxsh_prompt` in your config. Whatever it prints becomes the prompt, and `$?` inside it is still the last command's status:
+
+```sh
+oxsh_prompt() {
+    if [ $? -eq 0 ]; then c=32; else c=31; fi
+    printf '\033[36m%s\033[0m \033[%sm$\033[0m ' "$PWD" "$c"
+}
+```
+
+The function runs like a command substitution (in a forked copy of the shell), so it can't change your shell's variables by accident.
+
+**Missing newline marker.** If a command's output doesn't end with a newline (`printf hi`), oxsh prints a reverse-video `⏎` after it and starts the prompt on a fresh line, the same way zsh and fish do. Without this, the prompt would be glued to the end of the output and the line editor would get confused about where it is.
+
+### Syntax highlighting
+
+The command line is colored as you type:
+
+| Color | What |
+|---|---|
+| green | a command that exists: builtin, function, alias or a program on `PATH` |
+| **red** | a command that **doesn't** exist, so you see typos before pressing Enter. While you're still typing the first word, it stays green as long as some command starts with what you've typed. |
+| magenta | keywords: `if`, `then`, `for`, `while`, `case`, `{`, … |
+| yellow | quoted strings |
+| cyan | variables: `$HOME`, `${x:-y}`, `$(...)`, and `NAME=` in assignments |
+| blue | operators: `\|`, `&&`, `;`, `>`, `2>&1`, … |
+| light grey | options (`-l`, `--all`) |
+| dark grey | comments and autosuggestions |
+
+Colors use the 16 standard ANSI colors, so they follow your terminal's color scheme.
+
+### Autosuggestions
+
+As you type, oxsh shows the rest of a matching command in grey after the cursor:
+
+```text
+❯ git pu█sh origin main          (grey part = suggestion)
+```
+
+Suggestions come from:
+1. **History**: the newest entry that starts with exactly what you've typed.
+2. **Completion**: when there's no history match and the current word has exactly one possible completion, the rest of that word.
+
+| Key | Action |
+|---|---|
+| **→** (Right), **End**, **Ctrl+F**, **Ctrl+E** | accept the whole suggestion (when the cursor is at the end of the line) |
+| **Alt+F**, **Ctrl+→** | accept the next word of the suggestion |
+| keep typing | the suggestion updates or disappears |
+
+### Tab completion
+
+**Tab** completes the word under the cursor:
+
+- **In command position** (the first word, or after `|`, `;`, `&&`, `if`, `then`, `do`, …): builtins, functions, aliases and every executable on `PATH`. The `PATH` list is cached and refreshed every 5 seconds or when `PATH` changes.
+- **Paths**: anything containing `/`, starting with `.` or `~`, or not in command position. Directories get a trailing `/` so you can keep tabbing deeper. In command position, only executables and directories are offered.
+- **Variables**: a word starting with `$` completes to variable names.
+
+Behavior:
+- **One match** → it's inserted, followed by a space, or by `/` for a directory.
+- **Several matches with a longer common prefix** → the common prefix is inserted.
+- **Several matches, nothing more in common** → they're listed in columns below the prompt, up to 200, with "... and N more" after that.
+- **No matches** → the terminal bell rings.
+
+Special characters in completed names (spaces, quotes, `$`, `*`, parentheses, …) are escaped with backslashes automatically: `my file.txt` becomes `my\ file.txt`. Hidden files are only offered when you've typed a leading `.`.
+
+### History
+
+- Every command you run is saved to `~/.local/share/oxsh/history` (or `$XDG_DATA_HOME/oxsh/history`), one per line. Multi-line commands are stored on one line, with newlines written as `\n`.
+- It's written **immediately** after each command, so several open terminals all add to the same history and nothing is lost if a terminal crashes.
+- **Commands that start with a space are not saved**, which is handy for commands containing secrets. Repeating the previous command doesn't add a duplicate.
+- The file is trimmed to the newest 10,000 entries on startup.
+- `history` lists it, and `history -c` clears it (both in memory and on disk).
+- Set `OXSH_HISTFILE=/some/path` to use a different file.
+
+**Searching history:**
+
+| Key | Action |
+|---|---|
+| **↑** / **Ctrl+P** | the previous command **that starts with what you've typed** (fish-style prefix search). With an empty line, plain previous command. Duplicates are skipped. |
+| **↓** / **Ctrl+N** | the next one; past the newest, back to what you'd typed |
+| **Ctrl+R** | incremental search: type any part of a command, press Ctrl+R again for older matches and Ctrl+S for newer ones, Enter to run, Esc/Ctrl+G to cancel, any other key to edit the match |
+
+### Key bindings
+
+Emacs/readline-style bindings, the same as bash, zsh and fish defaults:
+
+| Key | Action |
+|---|---|
+| **Enter** | run the command (or continue on the next line if it's incomplete) |
+| **Ctrl+C** | discard the line; status becomes 130 |
+| **Ctrl+D** | on an empty line: exit (warns once if there are stopped jobs). Otherwise: delete the character under the cursor |
+| **←** / **Ctrl+B** | move left |
+| **→** / **Ctrl+F** | move right (or accept the suggestion at end of line) |
+| **Home** / **Ctrl+A** | start of line |
+| **End** / **Ctrl+E** | end of line (or accept the suggestion) |
+| **Alt+B** / **Ctrl+←** | back one word |
+| **Alt+F** / **Ctrl+→** | forward one word (or accept one word of the suggestion) |
+| **Backspace** / **Ctrl+H** | delete the character before the cursor |
+| **Delete** | delete the character under the cursor |
+| **Ctrl+W** | delete the previous whitespace-separated word |
+| **Alt+Backspace** | delete the previous word (stops at punctuation like `/`) |
+| **Alt+D** | delete the next word |
+| **Ctrl+K** | delete to end of line |
+| **Ctrl+U** | delete to start of line |
+| **Ctrl+Y** | paste (yank) the last deleted text |
+| **Ctrl+T** | swap the two characters before the cursor |
+| **Ctrl+L** | clear the screen |
+| **Tab** | complete |
+| **↑ ↓ Ctrl+P Ctrl+N Ctrl+R** | history (see above) |
+
+Long lines wrap across several rows and stay editable. A lone **Esc** is told apart from an escape sequence (arrow keys and so on) by waiting 30 ms for more bytes.
+
+### Multi-line commands
+
+If what you typed isn't complete yet, such as an open quote, an `if` without `fi`, a trailing `|` or `&&`, or a line ending in `\`, oxsh shows a `…` continuation prompt and keeps reading:
+
+```text
+❯ for f in *.txt
+… do
+…     wc -l $f
+… done
+```
+
+The whole thing is saved as **one** history entry. When you recall it, the line breaks show as a dim `↵`. Ctrl+C on a continuation line throws away the whole command.
+
+---
+
+## The language
+
+oxsh's syntax is POSIX `sh` syntax with a few deliberate changes (see [Word splitting](#word-splitting-the-rules) and [Differences](#differences-from-posix-sh-and-bash)). If you know bash, you know oxsh.
+
+### Commands, pipelines and lists
+
+```sh
+cmd arg1 arg2                 # simple command
+cmd1 | cmd2 | cmd3            # pipeline: stdout of each feeds stdin of the next
+! cmd                         # negate the exit status (0 ↔ 1)
+cmd1 && cmd2                  # run cmd2 only if cmd1 succeeded
+cmd1 || cmd2                  # run cmd2 only if cmd1 failed
+cmd1 ; cmd2                   # run one after the other (a newline works the same)
+cmd &                         # run in the background
+NAME=value cmd                # set NAME in cmd's environment only
+NAME=value                    # set a shell variable
+```
+
+`&&` and `||` have equal precedence and are evaluated left to right, as in POSIX: `a && b || c` means "c if a or b failed".
+
+The status of a pipeline is the status of its **last** command. Every stage of a pipeline runs in its own process, including builtins and loops, so `echo x | read v` doesn't set `v` in the main shell (same as bash).
+
+### Quoting
+
+| Syntax | Meaning |
+|---|---|
+| `'text'` | completely literal: no expansions, no escapes. Can't contain `'`. |
+| `"text"` | `$var`, `${…}`, `$(…)`, `` `…` `` and `$((…))` are expanded; `\` escapes only `$ ` `` ` `` `" \` and newline. No globbing. |
+| `\c` | outside quotes, makes any one character literal. `\` + newline continues the line. |
+
+```sh
+echo 'it costs $5'            # → it costs $5
+echo "home is $HOME"          # → home is /home/you
+echo don\'t                   # → don't
+echo "a 'nested' quote"       # → a 'nested' quote
+echo 'it'\''s'                # → it's   (the classic way to put ' inside '…')
+```
+
+### Variables
+
+```sh
+name=world                    # no spaces around =
+echo "hello $name"            # → hello world
+echo "${name}wide"            # braces separate the name from following text
+export EDITOR=nvim            # also put it in the environment of child processes
+export name                   # export an existing variable
+unset name                    # remove it
+```
+
+Variable names are letters, digits and `_`, and don't start with a digit. Variables inherited from the environment are automatically exported. `set` with no arguments lists all variables; `export` with no arguments lists the exported ones in a form you can paste back in.
+
+**Special parameters:**
+
+| Name | Value |
+|---|---|
+| `$0` | the shell or script name |
+| `$1` … `$9`, `${10}` … | positional parameters (script or function arguments) |
+| `$#` | how many positional parameters there are |
+| `$@` | all positional parameters; `"$@"` gives each one as a separate argument (use this one) |
+| `$*` | all positional parameters joined with spaces into one string |
+| `$?` | exit status of the last command |
+| `$$` | the shell's process id |
+| `$!` | process id of the last background job |
+| `$RANDOM` | a random number from 0 to 32767 |
+
+**Variables oxsh sets:** `PWD`, `OLDPWD` (updated by `cd`), `SHLVL` (incremented in each nested oxsh), `OXSH_VERSION`, and `PATH` (a sensible default if it's missing from the environment).
+
+### Parameter expansion
+
+| Syntax | Result |
+|---|---|
+| `$name`, `${name}` | the value, or empty if unset |
+| `${name:-word}` | the value, or `word` if `name` is unset or empty (`word` is itself expanded) |
+| `${#name}` | the length of the value in characters |
+
+```sh
+echo "editor: ${EDITOR:-vi}"
+echo "${#HOME} chars"
+greeting=${1:-hello}
+```
+
+### Command substitution
+
+`$(command)` runs `command` and is replaced by its output, with trailing newlines removed. The old backtick form `` `command` `` works too, but `$(…)` nests cleanly:
+
+```sh
+today=$(date +%F)
+echo "there are $(ls | wc -l) files in $(basename $(pwd))"
+x=$(false); echo $?           # → 1: an assignment gets the status of its $(…)
+```
+
+The command runs in a forked copy of the shell, so it sees your functions and variables but can't change them.
+
+### Arithmetic
+
+`$((expression))` evaluates integer arithmetic (64-bit, signed):
+
+```sh
+echo $((2 + 3 * 4))           # → 14
+n=5; echo $((n * 2))          # → 10: inside $((…)), bare names are variables
+echo $(( (1 + 2) ** 3 ))      # → 27
+echo $((0xff)) $((017))       # → 255 15  (hex and octal literals)
+echo $((n > 3 ? 100 : 0))     # → 100
+```
+
+Supported operators, from lowest to highest precedence:
+
+| Operators | |
+|---|---|
+| `?:` | ternary |
+| `\|\|` | logical or |
+| `&&` | logical and |
+| `\|` `^` `&` | bitwise or, xor, and |
+| `==` `!=` | equality |
+| `<` `<=` `>` `>=` | comparison (1 or 0) |
+| `<<` `>>` | shifts |
+| `+` `-` | add, subtract |
+| `*` `/` `%` | multiply, divide (truncating), remainder |
+| `**` | power (right-associative) |
+| `-` `+` `!` `~` | unary minus, plus, logical not, bitwise not |
+| `( )` | grouping |
+
+Unset or empty variables count as 0. Division by zero, overflow in `**`, and non-numeric variables are errors: the error is printed and the command doesn't run. Assignment operators inside `$((…))` (`x += 1`) are **not** supported; write `x=$((x + 1))`.
+
+### Word splitting: the rules
+
+This is the one place where oxsh **deliberately differs** from POSIX shells, to remove their best-known foot-gun.
+
+In bash and sh, an unquoted `$var` is split on whitespace and then glob-expanded, so `rm $file` with `file="my notes.txt"` tries to delete `my` and `notes.txt`. Everyone learns to write `"$var"` everywhere.
+
+In oxsh:
+
+| Expansion | Unquoted | Quoted |
+|---|---|---|
+| `$var`, `${…}` | **one argument, never split, never globbed** (empty → no argument) | one argument (empty → empty argument) |
+| `$(cmd)`, `` `cmd` `` | **split on whitespace** into several arguments | one argument |
+| `$((…))` | one argument | one argument |
+| `$@` | one argument per parameter | `"$@"`: one argument per parameter |
+| `$*` | one argument per parameter | `"$*"`: all joined with spaces |
+| `*.txt` written literally | glob-expanded | not expanded |
+
+```sh
+file="my notes.txt"
+touch $file                   # creates ONE file, "my notes.txt"
+pattern='*.txt'
+echo $pattern                 # → *.txt  (variables are never globbed)
+for w in $(echo a b c); do echo $w; done     # → a, b, c on separate lines
+for line in "$(cat list)"; do …              # whole output as one item
+empty=
+printf '[%s]' $empty x        # → [x]: an unquoted empty variable disappears
+printf '[%s]' "$empty" x      # → [][x]
+```
+
+Why is `$(…)` still split? Because `for f in $(ls)` and `kill $(pgrep foo)` are extremely common and that's what people want. Why aren't variables split? Because when you put a list in a variable and want it split, you can still do it on purpose with `set -- $(echo $list)` or a `for` over `$(…)`. An accidental split of a filename is never what you want.
+
+Quote characters inside an argument are removed (`"a"'b'c` → `abc`), as usual.
+
+### Globbing
+
+Unquoted wildcard characters in the words **you type** expand to matching file names, sorted:
+
+| Pattern | Matches |
+|---|---|
+| `*` | any run of characters (not `/`) |
+| `?` | exactly one character |
+| `[abc]`, `[a-z]` | one character from the set or range |
+| `[!abc]`, `[^abc]` | one character **not** in the set |
+| `**` | any number of directories (recursive): `src/**/*.rs` |
+| `\*` | a literal `*` |
+
+- Files starting with `.` are only matched when the pattern part starts with `.`, so `*` doesn't match `.git`, but `.*` does.
+- **A pattern that matches nothing is left as it is** (like bash without `failglob` or `nullglob`): `ls *.nope` passes `*.nope` to `ls`, which reports the missing file itself.
+- Quoted wildcards are literal: `echo '*'`, `echo "*.txt"`.
+- Patterns in `case` use the same matcher, but against strings instead of files.
+
+### Tilde expansion
+
+A word starting with `~` has it replaced by your home directory (`$HOME`): `~` → `/home/you`, `~/src` → `/home/you/src`. Only at the start of a word, and only unquoted. `~otheruser` is not supported. Globs after a tilde still work: `ls ~/src/*.rs`.
+
+### Redirections
+
+| Syntax | Effect |
+|---|---|
+| `< file` | read stdin from file |
+| `> file` | write stdout to file (truncate) |
+| `>> file` | append stdout to file |
+| `>\| file` | same as `>` |
+| `2> file` | write stderr to file (any fd number can go before the operator) |
+| `2>&1` | make fd 2 a copy of fd 1 ("stderr goes where stdout goes") |
+| `>&2` | stdout goes where stderr goes (print to stderr) |
+| `<&3` | stdin from fd 3 |
+| `2>&-` | close fd 2 |
+| `&> file` | stdout **and** stderr to file |
+| `&>> file` | append stdout and stderr |
+| `<< WORD` | here-document (see below) |
+
+Redirections are applied **left to right**, so order matters, as in every shell:
+
+```sh
+cmd > out.txt 2>&1      # both go to out.txt
+cmd 2>&1 > out.txt      # stderr → terminal, stdout → out.txt
+```
+
+They work on any command, including builtins, functions, loops and groups:
+
+```sh
+echo "error!" >&2
+for i in 1 2 3; do echo $i; done > numbers.txt
+{ echo header; cat data; } | less
+while read line; do echo "> $line"; done < input.txt
+```
+
+`exec` with only redirections applies them to the shell itself, permanently:
+
+```sh
+exec > log.txt 2>&1     # from here on, all output goes to log.txt
+```
+
+Error messages say what went wrong in plain words: `oxsh: out/x.txt: no such file or directory`.
+
+### Here-documents
+
+```sh
+cat <<EOF
+Hello $USER, today is $(date +%A).
+EOF
+
+cat <<'EOF'             # quoted delimiter: body is literal, no expansion
+echo $this stays as-is
+EOF
+
+if true; then
+	cat <<-EOF          # <<- strips leading TABs (not spaces) from each line
+	indented with tabs
+	EOF
+fi
+```
+
+Several here-documents on one line are read in order. The body starts on the line after the command.
+
+### Control flow
+
+**if**:
+
+```sh
+if test -f ~/.vimrc; then
+    echo "vim user"
+elif command -v nvim > /dev/null; then
+    echo "neovim user"
+else
+    echo "who knows"
+fi
+```
+
+The condition is any command list; its exit status decides. `[ … ]` and `test` are the usual external `test` program (`[ -f file ]`, `[ "$a" = "$b" ]`, `[ $n -lt 5 ]`, …).
+
+**for**:
+
+```sh
+for f in *.png; do convert "$f" "${f}.jpg"; done
+for arg; do echo $arg; done              # no "in": loops over "$@"
+for i in $(seq 1 10); do …; done
+```
+
+**while / until**:
+
+```sh
+while read -r line; do echo "got: $line"; done < file
+n=0; until [ $n -ge 3 ]; do n=$((n + 1)); done
+```
+
+**case**:
+
+```sh
+case "$file" in
+    *.tar.gz|*.tgz) tar xzf "$file" ;;
+    *.zip)          unzip "$file" ;;
+    *)              echo "don't know how to extract $file" ;;
+esac
+```
+
+Patterns are glob patterns. The first matching arm runs. `;;` ends an arm (the last one may leave it out), and `(pattern)` with a leading parenthesis is accepted too.
+
+**break / continue** work in `for`, `while` and `until`. `break 2` and `continue 2` act on the enclosing loop.
+
+**Groups**:
+
+```sh
+{ cmd1; cmd2; }         # run in the current shell (can set variables), shared redirections
+( cd /tmp; cmd )        # run in a subshell: cd and variable changes don't leak out
+```
+
+### Functions
+
+```sh
+greet() {
+    local name=${1:-world}      # local: restored when the function returns
+    echo "hello, $name"
+    return 0                    # optional; otherwise the last command's status
+}
+greet                           # → hello, world
+greet you                       # → hello, you
+
+function mkcd { mkdir -p "$1" && cd "$1"; }    # ksh/bash style is accepted too
+```
+
+- Inside a function, `$1`, `$2`, …, `$#`, `$@` are the function's arguments. They're restored afterwards.
+- Variables are **global** unless declared with `local`.
+- `NAME=value func` sets `NAME` only for the duration of the call.
+- Functions can call themselves recursively (up to 1000 levels deep).
+- `unset -f name` removes a function; `type name` tells you it's a function.
+- The body can be any compound command: `f() ( cd /tmp; ls )` runs in a subshell.
+
+### Aliases
+
+```sh
+alias ll='ls -lah'
+alias gs='git status'
+ll ~/Downloads                # → ls -lah ~/Downloads
+alias                         # list all
+unalias ll                    # remove one; unalias -a removes all
+```
+
+An alias replaces the first word of a command. An alias may use its own name (`alias ls='ls --color=auto'`); it isn't expanded again. Aliases must be simple commands, so use a function for anything with `;`, `|` or arguments in the middle.
+
+### Comments
+
+`#` starts a comment that runs to the end of the line, but only at the start of a word: `echo a#b` prints `a#b`.
+
+---
+
+## Builtin commands
+
+Run `help` to list these, or `type name` to see what any name refers to.
+
+| Builtin | Description |
+|---|---|
+| `cd [dir]` | change directory; no argument goes to `$HOME`, `cd -` goes to the previous one. Updates `PWD` and `OLDPWD`. |
+| `pwd` | print the current directory |
+| `echo [-n] [-e] args…` | print arguments; `-n` no newline; `-e` interpret `\n \t \\ \e \0NNN \c` |
+| `export [NAME[=value]…]` | export variables to child processes; no args lists exported variables |
+| `unset [-f] NAME…` | remove variables (or functions with `-f`) |
+| `local NAME[=value]…` | function-local variables |
+| `set` / `set -- args…` | list variables / replace the positional parameters |
+| `shift [n]` | drop the first n (default 1) positional parameters |
+| `read [-r] [-p prompt] [NAME…]` | read one line from stdin, split into the names (the last one gets the rest; default `REPLY`). Status 1 at end of input. |
+| `source file [args]`, `. file` | run a file in the current shell |
+| `eval args…` | run the arguments as shell code |
+| `exec [cmd args…]` | replace the shell with a command, or apply redirections to the shell |
+| `exit [n]` | exit the shell with status n (default: last status) |
+| `return [n]` | return from a function |
+| `break [n]`, `continue [n]` | loop control |
+| `alias`, `unalias` | manage aliases |
+| `type name…` | say whether a name is an alias, keyword, function, builtin or file (with path) |
+| `command cmd args` | run a builtin or program, skipping functions and aliases with that name |
+| `command -v name` | print how a name resolves (path for programs); status 1 if it doesn't exist. `-V` is like `type`. |
+| `jobs` | list background and stopped jobs |
+| `fg [%job]` | bring a job to the foreground |
+| `bg [%job]` | continue a stopped job in the background |
+| `wait [pid\|%job…]` | wait for background jobs (all of them by default) |
+| `kill [-SIG] pid\|%job…` | send a signal (default TERM); `kill -l` lists signals. Accepts `-9`, `-KILL`, `-SIGKILL`, `-s KILL`. |
+| `history [-c]` | list (or clear) the command history |
+| `true`, `false`, `:` | succeed, fail, succeed |
+| `help` | list builtins |
+
+Things like `test`/`[`, `printf`, `sleep` and `seq` are the normal external programs from your system.
+
+---
+
+## Job control
+
+In an interactive shell, each pipeline you run is a **job** with its own process group, the same model as bash, zsh and fish:
+
+```sh
+❯ vim notes.txt              # press Ctrl+Z inside vim
+oxsh: job 1 'vim notes.txt' has stopped (fg to resume)
+❯ make -j8 > build.log 2>&1 &
+[2] 41234
+❯ jobs
+[1]-  Stopped  vim notes.txt
+[2]+  Running  make -j8 > build.log 2>&1 &
+❯ fg %1                      # back to vim, exactly where you were
+❯ bg                         # continue the most recent stopped job in the background
+❯ kill %2                    # signal a whole job by number
+❯
+[2]  Done       make -j8 > build.log 2>&1 &
+```
+
+- **Ctrl+C** sends SIGINT and **Ctrl+Z** sends SIGTSTP to the **foreground job only**. The shell itself ignores them, so Ctrl+C never kills your shell.
+- `cmd &` starts a background job, prints `[job] pid`, and sets `$!`.
+- **Job specs:** `%1` (job number), `%+` or `%%` (current job), `%-` (previous), `%vim` (command starts with "vim"), `%?notes` (command contains "notes"). `fg` and `bg` without an argument use the current job.
+- When a background job finishes or is killed, you're told just before the next prompt.
+- `fg` restores the job's **terminal settings**, so full-screen programs (vim, less, htop) come back intact. After each foreground job, oxsh restores its own terminal settings, so a crashed program can't leave your terminal in raw mode.
+- A job killed by a signal (other than Ctrl+C or a broken pipe) is reported: `oxsh: 'cmd' terminated by signal SEGV (segmentation fault)`.
+- **Exiting with stopped jobs** warns you once; exit again to really leave. On exit, jobs get SIGHUP (and SIGCONT, so stopped ones can react to it), as in other shells.
+- Exit status of a job: its last command's status; `128 + N` if killed by signal N (Ctrl+C → 130); `148` when stopped with Ctrl+Z.
+
+Scripts run **without** job control: background jobs share the script's process group, and `fg`/`bg` report an error, like other shells.
+
+---
+
+## Configuration
+
+At the start of each **interactive** session, oxsh runs `~/.config/oxsh/config.oxsh` (or `$XDG_CONFIG_HOME/oxsh/config.oxsh`) if it exists. It's a normal oxsh script: set variables, define aliases and functions, change the prompt.
+
+There's a commented example in [`examples/config.oxsh`](examples/config.oxsh):
+
+```sh
+mkdir -p ~/.config/oxsh
+cp examples/config.oxsh ~/.config/oxsh/config.oxsh
+```
+
+```sh
+# ~/.config/oxsh/config.oxsh
+export EDITOR=nvim
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+
+alias ll='ls -lah'
+alias gs='git status'
+
+mkcd() { mkdir -p "$1" && cd "$1"; }
+
+oxsh_prompt() {
+    printf '%s ❯ ' "${PWD}"
+}
+```
+
+Errors in the config file are printed but don't stop the shell from starting. Scripts (`oxsh file`, `oxsh -c`) **don't** read the config, so they behave the same on every machine.
+
+---
+
+## Environment variables oxsh uses
+
+| Variable | Used for |
+|---|---|
+| `PATH` | finding commands (oxsh sets a default if missing) |
+| `HOME` | `~`, `cd` with no argument, finding config and history |
+| `PWD`, `OLDPWD` | set by `cd`; `cd -` |
+| `USER` | the default prompt |
+| `XDG_CONFIG_HOME` | config location (default `~/.config`) |
+| `XDG_DATA_HOME` | history location (default `~/.local/share`) |
+| `OXSH_HISTFILE` | overrides the history file path |
+| `SHLVL` | incremented on startup |
+| `OXSH_VERSION` | set by oxsh to its version |
+
+---
+
+## Exit statuses
+
+| Status | Meaning |
+|---|---|
+| 0 | success |
+| 1 | general failure (also: a builtin's error, a failed redirection, a failed expansion) |
+| 2 | syntax error, or invalid usage of a builtin |
+| 126 | the command exists but couldn't be executed (permission denied, …) |
+| 127 | command not found |
+| 128 + N | killed by signal N: 130 = Ctrl+C (INT), 137 = KILL, 141 = PIPE, 143 = TERM |
+| 148 | stopped by Ctrl+Z (TSTP) |
+
+When a command isn't found, oxsh suggests the closest command name it knows (builtins, functions, aliases and everything on `PATH`), using edit distance:
+
+```text
+oxsh: unknown command: gti (did you mean 'git'?)
+```
+
+---
+
+## Differences from POSIX sh and bash
+
+The deliberate differences:
+
+1. **Variables are never word-split or globbed** (see [Word splitting](#word-splitting-the-rules)). `$(…)` still splits on whitespace. `IFS` is not used.
+2. **A syntax error anywhere means nothing runs**: whole scripts are parsed before running.
+3. **Text files without a `#!` line** run by oxsh are run as oxsh scripts, not `/bin/sh` scripts.
+
+Not implemented (yet). Pull requests welcome:
+
+- `set -e`, `set -u`, `set -x`, `set -o pipefail` and other shell options
+- Parameter expansions beyond `${x}`, `${x:-y}`, `${#x}`: `${x:=y}`, `${x:?msg}`, `${x:+y}`, `${x#pat}`, `${x%pat}`, `${x/a/b}`, substring
+- Arrays, associative arrays
+- `trap`, `ulimit`, `umask`, `getopts`, `printf` builtin (the external `printf` works), `test` builtin (the external one works), `times`, `readonly`, `hash`
+- `[[ … ]]`, `(( … ))` as commands, `select`, brace expansion `{a,b}` and `{1..10}`, process substitution `<(…)`, `$'…'` strings, `~user`
+- Assignment operators in arithmetic (`$((x += 1))`, `x++`)
+- Login-shell profile files (`/etc/profile`, `~/.profile`)
+- Here-strings `<<<`
+- `<>` (open read-write)
+- Multi-column-wide characters (CJK, many emoji) in the line editor: they're shown, but the cursor will be misplaced
+
+---
+
+## How it works (architecture)
+
+oxsh is one binary built from these modules, about 6,000 lines including tests:
+
+```text
+src/
+├── main.rs         argument parsing, the interactive loop (REPL), terminal takeover
+├── sys.rs          hand-written libc bindings (fork, execve, pipe2, dup2, waitpid,
+│                   setpgid, tcsetpgrp, termios, poll, signals…) and safe wrappers
+├── ast.rs          the syntax tree types
+├── parser.rs       recursive-descent parser: text → syntax tree
+├── shell.rs        the Shell struct: variables, functions, aliases, PATH lookup, suggestions
+├── expand.rs       word expansion: parameters, $(…), $((…)), ~, field splitting, globs
+├── arith.rs        the $((…)) expression evaluator (precedence climbing)
+├── glob.rs         wildcard matching and directory walking (*, ?, [..], **)
+├── exec.rs         the executor: lists, pipelines, fork/exec, redirections, functions, loops
+├── jobs.rs         the job table, waiting, fg/bg, stop and termination reporting
+├── builtins.rs     cd, export, read, kill, jobs, … (everything in the builtin table)
+├── editor.rs       the line editor: raw mode, key decoding, redraw, history search, completion menu
+├── interactive.rs  highlighting, completion and autosuggestion logic; the prompt
+└── history.rs      the history file
+tests/
+└── scripts.rs      end-to-end tests that run the real binary
+```
+
+### The pipeline from keypress to process
+
+1. **Reading.** `editor.rs` puts the terminal in raw mode (`tcsetattr`: no echo, no line buffering, no signals from keys) and reads one byte at a time. Escape sequences become keys: `ESC [ A` is Up. After every key, the whole prompt and line are redrawn: move up to the prompt's first row, clear to the end of screen, print the prompt, the **highlighted** line and the grey suggestion, then put the cursor back. Redrawing everything is simple, and plenty fast for one line.
+
+2. **Parsing.** `parser.rs` is a hand-written recursive-descent parser that works directly on characters, with no separate tokenizer, because in shell language the meaning of a character depends on context (`#` is a comment only at the start of a word, `}` closes a group only in command position, and so on). It produces the tree in `ast.rs`:
+
+   ```text
+   List = [Item]                  "a && b & c"  →  two items, first one in the background
+   Item = AndOr + background flag
+   AndOr = Pipeline (&&|| Pipeline)*
+   Pipeline = [! ] Command (| Command)*
+   Command = Simple | If | Loop | For | Case | Group | Subshell | FuncDef, + redirections
+   Word = [Seg]                   "a$b'c'" = [Lit("a"), Param(b), Quoted("c")]
+   ```
+
+   A word stays a list of segments (literal, quoted, parameter, command substitution, arithmetic) until it's run, because expansion depends on run-time state. The parser reports `Incomplete` separately from real syntax errors, which is how the REPL knows to show the `…` prompt instead of an error.
+
+3. **Expanding.** `expand.rs` turns each `Word` into zero or more strings, following [the rules above](#word-splitting-the-rules). The neat trick is how globbing knows which `*` you typed and which came from a variable: expansion builds a glob **pattern** in which every character that came from quotes or a variable is escaped with `\`, and only typed literal text keeps its wildcards. If the pattern has no unescaped wildcards, it's just unescaped back into a string.
+
+4. **Executing.** `exec.rs` walks the tree:
+   - A **single builtin, function or compound command** (`if`, `for`, `{ }`) runs inside the shell process, so `cd` and variable assignments work. Its redirections are applied temporarily: the original fd is saved with `fcntl(F_DUPFD_CLOEXEC)` to a high number, `dup2` puts the file in place, and afterwards the saved copy is `dup2`'d back.
+   - An **external command or a pipeline** forks one child per stage. Each child:
+     1. joins the job's process group (`setpgid`), and in the foreground takes the terminal (`tcsetpgrp`). The parent does the same two calls too, because nobody knows which process runs first after `fork`.
+     2. resets signal handling to defaults: the shell ignores SIGINT, SIGTSTP, … but `vim` shouldn't. Rust also ignores SIGPIPE by default, which would make `yes | head` run forever, so that one is reset too.
+     3. `dup2`s pipe ends onto stdin/stdout, applies redirections, and either `execve`s the program directly or, for a builtin or loop inside a pipeline, runs it and `_exit`s.
+   - Every pipe and saved fd is opened with **close-on-exec**, so programs never inherit stray file descriptors and pipelines always see EOF.
+   - stdout and stderr are **flushed before every fork**, so buffered output is never written twice.
+
+5. **Waiting.** `jobs.rs` waits for the job's processes with `waitpid(…, WUNTRACED)`, so it also notices when they're *stopped*. Then it takes the terminal back (`tcsetpgrp`) and restores the shell's terminal modes. A stopped job keeps its own saved terminal modes for `fg` to restore. Background jobs are collected without blocking (`WNOHANG`) before each prompt.
+
+### Why no dependencies?
+
+Partly a challenge, partly to keep it easy to learn from: every system call oxsh makes is declared in `sys.rs` in about 30 lines of `extern "C"`, with the struct layouts written out. You can read exactly what a shell asks of the kernel. The price is portability: those declarations target **Linux x86_64** (struct `termios` layout, constant values like `TIOCGWINSZ`). A `libc`-crate port would be easy if anyone needs macOS or BSD.
+
+---
+
+## Development
+
+```sh
+cargo build                 # debug build → target/debug/oxsh
+cargo test                  # unit tests + end-to-end script tests
+cargo clippy                # lints (CI fails on warnings)
+cargo fmt                   # format (120-column lines, see rustfmt.toml)
+cargo run                   # start a debug oxsh
+cargo run -- -c 'echo hi'   # run a command with it
+```
+
+**Tests:**
+- **Unit tests** live next to the code: the parser (structure and syntax errors), glob matching, arithmetic precedence and errors, expansion rules (including a real forked `$(…)`), signal names, edit distance, history encoding, highlighting (the colored output must strip back to exactly the input), completion, and echo escapes.
+- **End-to-end tests** in `tests/scripts.rs` run the compiled `oxsh` binary with `-c` and check stdout, stderr and exit status. They cover quoting, variables, pipelines, `SIGPIPE`, every control structure, functions, recursion, here-documents, redirection order, globbing in a temp directory, background jobs, and error messages.
+- **Interactive behavior** (line editor, job control, Ctrl+Z/fg) was checked by driving oxsh in a pseudo-terminal and rendering the screen with a terminal emulator library. That harness isn't in the repo yet.
+
+CI (GitHub Actions, `.github/workflows/ci.yml`) runs build, tests and clippy on every push.
+
+**Adding a builtin:** add a `(name, description)` entry to `BUILTINS` in `shell.rs` (this makes it highlight, complete and show in `help`), then a match arm in `builtins::run` that calls your function. Write output with `out()` / `err()`, not `print!`, so redirections and error handling work.
+
+---
+
+## Roadmap
+
+Roughly in order:
+
+- [ ] `set -e` / `-u` / `-x` / `pipefail`
+- [ ] The rest of POSIX parameter expansion (`${x#pat}`, `${x%pat}`, `${x:=y}`, `${x:?}`, `${x:+y}`), plus `${x/a/b}`
+- [ ] `trap`, `printf` builtin, `test`/`[` builtin (faster, and works without coreutils)
+- [ ] Brace expansion `{a,b,c}` and `{1..10}`
+- [ ] Smarter completion: options parsed from `--help`, git subcommands and branches, `cd` offering only directories
+- [ ] Themes: configurable colors for highlighting and the prompt
+- [ ] Unicode width support in the line editor (CJK and emoji)
+- [ ] Login shell: read `/etc/profile` and `~/.profile`
+- [ ] Plugins: load prompt segments and completions from `~/.config/oxsh/plugins/`
+- [ ] macOS support (via conditional struct layouts or the `libc` crate)
+- [ ] Commit the pty-based interactive test harness
+
+---
+
+## FAQ
+
+**Does it run bash scripts?** Simple ones, often. Anything using `[[ ]]`, arrays, `set -e`, `${x//a/b}` or other bashisms won't work yet. Keep `#!/bin/bash` scripts running under bash; the `#!` line takes care of that automatically, even when you start them from oxsh.
+
+**Why `❯`?** It looks nice, and it's the same character as in fish and starship. If your font lacks it, define `oxsh_prompt`.
+
+**Does it work on macOS / ARM?** Not yet. `sys.rs` hard-codes Linux x86_64 struct layouts and constants. Linux on aarch64 would probably need only small changes, since the termios layout is the same. Contributions welcome.
+
+**Why is it called oxsh?** Rust → oxide → ox + sh.
+
+**Is it safe to use as my login shell?** It's version 0.1. Use it as your terminal's shell first (see [above](#using-oxsh-as-your-login-shell)), and keep bash around.
+
+---
+
+## License
+
+oxsh is free software, licensed under the **GNU General Public License, version 3 or later** ([GPL-3.0-or-later](https://www.gnu.org/licenses/gpl-3.0.html)). The full text is in [`LICENSE`](LICENSE).
+
+In short: you may use, study, change and redistribute oxsh, including commercially. If you distribute a modified version (or a program that includes oxsh's code), you must release its source code under the GPL too, keep the copyright and license notices, and state what you changed. oxsh comes with no warranty.

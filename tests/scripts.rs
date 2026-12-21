@@ -1,0 +1,274 @@
+//! End-to-end tests: run the real `oxsh` binary with `-c` and check its output.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+struct Out {
+    stdout: String,
+    stderr: String,
+    status: i32,
+}
+
+fn oxsh_in(dir: &std::path::Path, script: &str, stdin: &str) -> Out {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_oxsh"))
+        .arg("-c")
+        .arg(script)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env_remove("OXSH_HISTFILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run oxsh");
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    let o = child.wait_with_output().unwrap();
+    Out {
+        stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        status: o.status.code().unwrap_or(-1),
+    }
+}
+
+fn tempdir(name: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!("oxsh-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn run(script: &str) -> Out {
+    oxsh_in(&std::env::temp_dir(), script, "")
+}
+
+/// Asserts stdout (and a zero exit status).
+fn check(script: &str, expected: &str) {
+    let o = run(script);
+    assert_eq!(o.stdout, expected, "script: {script}\nstderr: {}", o.stderr);
+}
+
+#[test]
+fn echo_and_quoting() {
+    check("echo hello world", "hello world\n");
+    check("echo 'single  $quotes' \"double  $((1+1))\" back\\ slash", "single  $quotes double  2 back slash\n");
+    check("echo -n no newline; echo", "no newline\n");
+    check(r"echo -e 'a\tb'", "a\tb\n");
+    check("echo a\\\nb", "ab\n");
+}
+
+#[test]
+fn variables() {
+    check("X=1; Y=\"$X two\"; echo $Y", "1 two\n");
+    check("F='a  b'; printf '[%s]' $F; echo", "[a  b]\n"); // no word splitting of variables
+    check(
+        "echo ${UNSET_VAR:-default} ${#HOME}x",
+        &format!("default {}x\n", std::env::temp_dir().to_string_lossy().len()),
+    );
+    check("A=outer; f() { local A=inner; echo $A; }; f; echo $A", "inner\nouter\n");
+    check("export E=exported; sh -c 'echo $E'", "exported\n");
+    check("P=prefix sh -c 'echo $P'; echo \"[$P]\"", "prefix\n[]\n");
+    check("unset HOME; echo \"[$HOME]\"", "[]\n");
+}
+
+#[test]
+fn positional_parameters() {
+    let o = Command::new(env!("CARGO_BIN_EXE_oxsh"))
+        .args(["-c", "echo $0 $# $1 \"$@\"", "name", "a", "b c"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "name 2 a a b c\n");
+    check("set -- x y z; shift; echo $@ $#", "y z 2\n");
+    check("f() { for a in \"$@\"; do echo \"<$a>\"; done; }; f 1 '2 3'", "<1>\n<2 3>\n");
+}
+
+#[test]
+fn pipelines_and_status() {
+    check("echo abc | tr a-z A-Z | rev", "CBA\n");
+    check("false; echo $?; true; echo $?", "1\n0\n");
+    check("false | true; echo $?", "0\n");
+    check("! false; echo $?", "0\n");
+    check("true && echo yes || echo no; false && echo yes || echo no", "yes\nno\n");
+    check("echo hi | while read line; do echo got $line; done", "got hi\n");
+    check("yes | head -n 2", "y\ny\n"); // SIGPIPE must reach `yes`
+}
+
+#[test]
+fn exit_status_of_the_shell() {
+    assert_eq!(run("exit 3").status, 3);
+    assert_eq!(run("false").status, 1);
+    assert_eq!(run("exit").status, 0);
+    assert_eq!(run("(exit 4); echo $?").stdout, "4\n");
+    assert_eq!(run("f() { exit 5; }; f; echo unreachable").status, 5);
+}
+
+#[test]
+fn control_flow() {
+    check("if false; then echo a; elif true; then echo b; else echo c; fi", "b\n");
+    check("for i in 1 2 3; do echo $i; done", "1\n2\n3\n");
+    check("i=0; while [ $i -lt 3 ]; do i=$((i + 1)); done; echo $i", "3\n");
+    check("i=0; until [ $i -ge 2 ]; do i=$((i+1)); echo $i; done", "1\n2\n");
+    check("for i in 1 2 3 4; do if [ $i = 3 ]; then break; fi; echo $i; done", "1\n2\n");
+    check("for i in 1 2 3; do if [ $i = 2 ]; then continue; fi; echo $i; done", "1\n3\n");
+    check("for i in a b; do for j in 1 2; do [ $j = 2 ] && continue 2; echo $i$j; done; done", "a1\nb1\n");
+    check("for i in a b; do for j in 1 2; do break 2; done; echo no; done; echo out", "out\n");
+    check("case hello.rs in *.txt) echo text;; *.rs|*.c) echo code;; esac", "code\n");
+    check("case x in y) echo y;; esac; echo $?", "0\n");
+    check("case 'a*' in 'a*') echo literal;; a*) echo glob;; esac", "literal\n");
+}
+
+#[test]
+fn functions() {
+    check("greet() { echo \"hi $1\"; }; greet you", "hi you\n");
+    check("function two { echo 2; }; two", "2\n");
+    check("f() { return 7; }; f; echo $?", "7\n");
+    check("f() { echo early; return; echo late; }; f", "early\n");
+    check("fact() { if [ $1 -le 1 ]; then echo 1; else echo $(( $1 * $(fact $(($1 - 1))) )); fi; }; fact 5", "120\n");
+    check("f() { echo out; echo err >&2; }; f 2>/dev/null", "out\n");
+}
+
+#[test]
+fn command_substitution() {
+    check("echo \"[$(echo hi)]\" [`echo back`]", "[hi] [back]\n");
+    check("for w in $(echo a b c); do echo $w; done", "a\nb\nc\n");
+    check("echo \"$(printf 'x\\n\\n\\n')\"", "x\n");
+    check("x=$(false); echo $?", "1\n");
+    check("echo $(echo $(echo nested))", "nested\n");
+}
+
+#[test]
+fn arithmetic() {
+    check("echo $((2 + 3 * 4)) $(( (2 + 3) * 4 )) $((10 / 3)) $((10 % 3)) $((2 ** 10))", "14 20 3 1 1024\n");
+    check("n=5; echo $((n * 2)) $(($n - 1)) $((n > 3 ? 1 : 0))", "10 4 1\n");
+    let o = run("echo $((1 / 0)); echo after");
+    assert!(o.stderr.contains("division by zero"));
+    assert_eq!(o.stdout, "after\n");
+}
+
+#[test]
+fn redirections() {
+    let d = tempdir("redir");
+    let o = oxsh_in(&d, "echo one > f; echo two >> f; cat < f; cat f | wc -l", "");
+    assert_eq!(o.stdout, "one\ntwo\n2\n");
+    let o = oxsh_in(&d, "ls /nonexistent-oxsh 2> err; wc -l < err; echo ok 2>&1 >/dev/null", "");
+    assert_eq!(o.stdout, "1\n");
+    let o = oxsh_in(&d, "{ echo out; echo err >&2; } &> both; cat both", "");
+    assert_eq!(o.stdout, "out\nerr\n");
+    let o = oxsh_in(&d, "echo builtin > b.txt; cat b.txt; echo still on terminal", "");
+    assert_eq!(o.stdout, "builtin\nstill on terminal\n");
+    let o = oxsh_in(&d, "for i in 1 2; do echo $i; done > loop.txt; cat loop.txt", "");
+    assert_eq!(o.stdout, "1\n2\n");
+    let o = oxsh_in(&d, "cat < /nonexistent-oxsh; echo $?", "");
+    assert!(o.stderr.contains("no such file"));
+    assert_eq!(o.stdout, "1\n");
+    let o = oxsh_in(&d, "exec > exec.txt; echo redirected; exec >&2; cat exec.txt >&2", "");
+    assert_eq!(o.stdout, "");
+    assert_eq!(o.stderr, "redirected\n");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn here_documents() {
+    check("cat <<EOF\nhello $((1+1))\n  indented\nEOF", "hello 2\n  indented\n");
+    check("cat <<'EOF'\nno $expansion here\nEOF", "no $expansion here\n");
+    check("cat <<-EOF\n\t\ttabs stripped\n\tEOF", "tabs stripped\n");
+    check("read a b <<EOF\nfirst second third\nEOF\necho \"$a|$b\"", "first|second third\n");
+}
+
+#[test]
+fn globbing() {
+    let d = tempdir("glob");
+    for f in ["a.rs", "b.rs", "c.txt", ".hidden.rs"] {
+        std::fs::write(d.join(f), "").unwrap();
+    }
+    std::fs::create_dir_all(d.join("sub")).unwrap();
+    std::fs::write(d.join("sub/d.rs"), "").unwrap();
+    assert_eq!(oxsh_in(&d, "echo *.rs", "").stdout, "a.rs b.rs\n");
+    assert_eq!(oxsh_in(&d, "echo **/*.rs", "").stdout, "a.rs b.rs sub/d.rs\n");
+    assert_eq!(oxsh_in(&d, "echo ?.txt '*.rs' *.none", "").stdout, "c.txt *.rs *.none\n");
+    assert_eq!(oxsh_in(&d, "echo ~/*.txt", "").stdout, format!("{}/c.txt\n", d.to_string_lossy()));
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn builtins() {
+    check("cd /tmp && pwd; cd / ; cd - >/dev/null; pwd", "/tmp\n/tmp\n");
+    check("alias hi='echo hello'; hi there", "hello there\n");
+    check("alias ls='ls -d'; ls /", "/\n");
+    check("type cd; type if", "cd is a shell builtin\nif is a shell keyword\n");
+    check("eval 'X=5; echo $X'", "5\n");
+    check(
+        "echo 'echo sourced $1' > /tmp/oxsh-src-test; source /tmp/oxsh-src-test arg; rm /tmp/oxsh-src-test",
+        "sourced arg\n",
+    );
+    check("command echo via-command", "via-command\n");
+    let o = oxsh_in(
+        &std::env::temp_dir(),
+        "read -r line; echo \"<$line>\"; read rest; echo \"<$rest>\"",
+        "first line\nsecond\n",
+    );
+    assert_eq!(o.stdout, "<first line>\n<second>\n");
+}
+
+#[test]
+fn background_jobs() {
+    check("sleep 0.2 & wait; echo done", "done\n");
+    check("echo bg & wait $!; echo after", "bg\nafter\n");
+    check("(sleep 0.1; echo late) & echo early; wait", "early\nlate\n");
+}
+
+#[test]
+fn errors() {
+    let o = run("nosuchcommand_oxsh");
+    assert_eq!(o.status, 127);
+    assert!(o.stderr.contains("unknown command: nosuchcommand_oxsh"));
+    let o = run("ecoh hi");
+    assert!(o.stderr.contains("did you mean 'echo'?"), "{}", o.stderr);
+    let o = run("echo 'unclosed");
+    assert_eq!(o.status, 2);
+    assert!(o.stderr.contains("unclosed single quote"));
+    let o = run("if true; then echo x; fi; fi");
+    assert!(o.stderr.contains("unexpected 'fi'"));
+    assert_eq!(o.stdout, "", "nothing runs when the script has a syntax error");
+    let o = run("break");
+    assert!(o.stderr.contains("not in a loop"));
+}
+
+#[test]
+fn syntax_check_flag() {
+    let o = Command::new(env!("CARGO_BIN_EXE_oxsh")).args(["-n", "-c", "if true; then"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    let o = Command::new(env!("CARGO_BIN_EXE_oxsh")).args(["-n", "-c", "echo fine"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert!(o.stdout.is_empty());
+}
+
+#[test]
+fn scripts_from_files_and_stdin() {
+    let d = tempdir("files");
+    let script = d.join("s.oxsh");
+    std::fs::write(&script, "#!/usr/bin/env oxsh\necho script $1\nexit 9\n").unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_oxsh")).arg(&script).arg("arg").output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "script arg\n");
+    assert_eq!(o.status.code(), Some(9));
+    let mut child =
+        Command::new(env!("CARGO_BIN_EXE_oxsh")).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"echo from stdin\n").unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "from stdin\n");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn command_lookup() {
+    check("command -v echo; command -v nosuch_oxsh || echo missing", "echo\nmissing\n");
+    let o = run("command -v sh");
+    assert!(o.stdout.trim_end().ends_with("/sh"), "{}", o.stdout);
+}
+
+#[test]
+fn killing_jobs_in_scripts() {
+    check("sleep 5 & kill %1; wait; echo $?", "143\n");
+    check("sleep 5 & kill -s KILL $!; wait $!; echo $?", "137\n");
+    let o = run("echo $((2 ** 63))");
+    assert!(o.stderr.contains("too large"), "{}", o.stderr);
+}

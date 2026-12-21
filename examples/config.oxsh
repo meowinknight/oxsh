@@ -1,0 +1,21 @@
+# Example oxsh config. Copy it to ~/.config/oxsh/config.oxsh
+# It runs at the start of every interactive session.
+
+export EDITOR=nvim
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+
+alias ll='ls -lah'
+alias gs='git status'
+alias ..='cd ..'
+
+# Make a directory and cd into it.
+mkcd() {
+    mkdir -p "$1" && cd "$1"
+}
+
+# A custom prompt: whatever this function prints becomes the prompt.
+# Remove it to get the built-in one (user@host ~/dir (branch) ❯).
+# oxsh_prompt() {
+#     if [ $? -eq 0 ]; then color=32; else color=31; fi
+#     printf '\033[36m%s\033[0m \033[%sm>\033[0m ' "${PWD##*/}" "$color"
+# }
